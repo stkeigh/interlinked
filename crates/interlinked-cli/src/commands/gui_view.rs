@@ -85,6 +85,28 @@ pub(super) fn persist_pm_if_dirty(
 }
 
 #[cfg(feature = "mia-gui")]
+pub(super) fn hydrate_vcs_diff_hunks(app: &mut mia_gui::WorkstationApp, target_dir: &Path) {
+    let Ok(raw_hunks) = drongo_git::GitWorktreeOps::read_worktree_diff_hunks(
+        target_dir,
+        mia_gui::MAX_VCS_DIFF_HUNKS,
+    ) else {
+        return;
+    };
+    let previews = raw_hunks
+        .into_iter()
+        .map(|hunk| mia_gui::VcsDiffHunkPreview {
+            file_path: hunk.file_path,
+            old_start: hunk.old_start,
+            new_start: hunk.new_start,
+            added: u32::try_from(hunk.added).unwrap_or(u32::MAX),
+            removed: u32::try_from(hunk.removed).unwrap_or(u32::MAX),
+            preview_lines: hunk.preview_lines,
+        })
+        .collect();
+    app.set_vcs_diff_hunks(previews);
+}
+
+#[cfg(feature = "mia-gui")]
 pub(super) fn render_view_export(
     app: &mia_gui::WorkstationApp,
     format: GuiViewFormat,
@@ -300,6 +322,86 @@ mod tests {
         if let Some(parent) = repo.parent() {
             let _ = fs::remove_dir_all(parent);
         }
+        Ok(())
+    }
+
+    struct RaiiTempGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for RaiiTempGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn hydrate_vcs_diff_hunks_populates_panel_and_projects_diff_line() -> Result<(), String> {
+        use std::process::{Command, Stdio};
+
+        let seq = GUI_VIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = env::temp_dir().join(format!(
+            "interlinked-cli-gui-vcs-diff-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let home = base.join("home");
+        fs::create_dir_all(repo.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        let _guard = RaiiTempGuard { path: base };
+
+        let tracked = repo.join("src/lib.rs");
+        fs::write(&tracked, "pub fn answer() -> u32 {\n    41\n}\n").map_err(|e| e.to_string())?;
+
+        let run_git = |g_args: &[&str]| -> Result<(), String> {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(g_args)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git {:?} failed: {}",
+                    g_args,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(())
+        };
+
+        run_git(&["init", "-q"])?;
+        run_git(&["config", "user.email", "mia@interlinked.local"])?;
+        run_git(&["config", "user.name", "Mia Diff"])?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "feat: seed diff fixture"])?;
+
+        // Introduce an unstaged modification in the tracked file.
+        fs::write(&tracked, "pub fn answer() -> u32 {\n    42\n}\n").map_err(|e| e.to_string())?;
+
+        let mut hydrated = hydrate_tabbed_workstation_app_with_options(
+            &repo,
+            800,
+            480,
+            GuiTabChoice::Drongo,
+            true,
+            Some(&home),
+        );
+        hydrate_vcs_diff_hunks(&mut hydrated.app, &repo);
+
+        assert!(!hydrated.app.vcs_diff_panel.hunks.is_empty());
+        assert_eq!(hydrated.app.vcs_diff_panel.hunks[0].file_path, "src/lib.rs");
+        assert!(hydrated.app.vcs_diff_panel.hunks[0].added >= 1);
+        assert!(hydrated.app.vcs_diff_panel.hunks[0].removed >= 1);
+
+        let view_json = interlinked_dispatch::view_node_to_json(&hydrated.app.project_view_node())
+            .to_compact_string();
+        assert!(
+            view_json.contains("Diff:") && view_json.contains("src/lib.rs"),
+            "expected projected ViewNode to include Diff: hunk summary, got: {view_json}"
+        );
         Ok(())
     }
 }

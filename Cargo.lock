@@ -92,6 +92,7 @@ dependencies = [
  "drongo-mesh",
  "drongo-syntax",
  "interlinked-broker",
+ "interlinked-cad-solve",
  "interlinked-codec-indd",
  "interlinked-core",
  "interlinked-cortex",

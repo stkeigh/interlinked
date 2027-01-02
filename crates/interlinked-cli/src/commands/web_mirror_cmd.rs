@@ -25,8 +25,8 @@ use interlinked_core::json::parse_json;
 use interlinked_crypto::blake3_hash;
 #[cfg(feature = "mia-gui")]
 use interlinked_dispatch::{
-    AgentGrantFlags, DispatchRouter, InputOrigin, Principal, RouteRequest, RouteStatus,
-    render_view_document_html, view_node_to_json,
+    AgentGrantFlags, DispatchRouter, InputOrigin, MAX_SSE_RING_EVENTS, Principal, RouteRequest,
+    RouteStatus, SseEventRing, render_view_document_html, view_node_to_json,
 };
 
 #[cfg(feature = "mia-gui")]
@@ -68,6 +68,7 @@ struct WebMirrorSummary {
     requests_served: usize,
     dispatches_applied: usize,
     pm_auto_saves: usize,
+    chat_messages: usize,
     active_tab: String,
     off_root: bool,
 }
@@ -251,17 +252,19 @@ fn emit_mirror_summary(summary: &WebMirrorSummary, as_json: bool) {
             ("requestsServed", j_usize(summary.requests_served)),
             ("dispatchesApplied", j_usize(summary.dispatches_applied)),
             ("pmAutoSaves", j_usize(summary.pm_auto_saves)),
+            ("chatMessages", j_usize(summary.chat_messages)),
             ("activeTab", JsonValue::Str(summary.active_tab.clone())),
             ("offRoot", JsonValue::Bool(summary.off_root)),
         ]);
         println!("{}", out.to_pretty_string().trim_end());
     } else {
         println!(
-            "web-mirror: bind={} | requests={} | dispatches={} | pm_auto_saves={} | tab={}",
+            "web-mirror: bind={} | requests={} | dispatches={} | pm_auto_saves={} | chat={} | tab={}",
             summary.bind_addr,
             summary.requests_served,
             summary.dispatches_applied,
             summary.pm_auto_saves,
+            summary.chat_messages,
             summary.active_tab
         );
     }
@@ -272,9 +275,11 @@ struct MirrorRuntime {
     app: mia_gui::WorkstationApp,
     pm_store_path: std::path::PathBuf,
     router: DispatchRouter<mia_gui::WorkstationApp>,
+    sse_ring: SseEventRing,
     generation: u64,
     dispatches_applied: usize,
     pm_auto_saves: usize,
+    chat_messages: usize,
 }
 
 #[cfg(feature = "mia-gui")]
@@ -299,13 +304,19 @@ fn serve_web_mirror_listener(
         args.off_root,
         home_override,
     );
+    let mut sse_ring = SseEventRing::new();
+    let initial_view = hydrated.app.project_view_node();
+    let _ = sse_ring.push_view(&initial_view);
+
     let mut state = MirrorRuntime {
         app: hydrated.app,
         pm_store_path: hydrated.pm_store_path,
         router: mia_gui::WorkstationApp::build_live_dispatch_router(),
+        sse_ring,
         generation: 1,
         dispatches_applied: 0,
         pm_auto_saves: 0,
+        chat_messages: 0,
     };
 
     let mut requests_served = 0usize;
@@ -328,6 +339,7 @@ fn serve_web_mirror_listener(
         requests_served,
         dispatches_applied: state.dispatches_applied,
         pm_auto_saves: state.pm_auto_saves,
+        chat_messages: state.chat_messages,
         active_tab: active_tab.to_string(),
         off_root: args.off_root,
     })
@@ -473,13 +485,14 @@ fn route_http_request(stream: &mut TcpStream, state: &mut MirrorRuntime, req: &P
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => serve_html_root(stream, state),
         ("GET", "/view.json") => serve_view_json(stream, state),
-        ("GET", "/events") => serve_sse_snapshot(stream, state),
+        ("GET", "/events") => serve_sse_events(stream, state, req),
         ("POST", "/dispatch") => serve_dispatch_post(stream, state, req, None),
+        ("POST", "/chat") => serve_chat_post(stream, state, req),
         ("POST", path) if path.starts_with("/action/") => {
             let route = path.strip_prefix("/action/").unwrap_or("");
             serve_dispatch_post(stream, state, req, Some(route));
         }
-        (_, "/" | "/view.json" | "/events" | "/dispatch") => {
+        (_, "/" | "/view.json" | "/events" | "/dispatch" | "/chat") => {
             write_json_response(
                 stream,
                 "405 Method Not Allowed",
@@ -534,24 +547,38 @@ fn serve_view_json(stream: &mut TcpStream, state: &MirrorRuntime) {
         .into_iter()
         .map(|r| JsonValue::Str(r.to_string()))
         .collect();
+    let recent_chat = state
+        .sse_ring
+        .recent_chat(MAX_SSE_RING_EVENTS)
+        .into_iter()
+        .map(|m| m.to_json())
+        .collect();
     let body = j_obj([
         ("ok", JsonValue::Bool(true)),
         (
             "generation",
             JsonValue::Int(i64::try_from(state.generation).unwrap_or(i64::MAX)),
         ),
+        (
+            "latestEventId",
+            JsonValue::Int(i64::try_from(state.sse_ring.latest_id()).unwrap_or(i64::MAX)),
+        ),
         ("activeTab", JsonValue::Str(active_tab.to_string())),
         ("pmDirty", JsonValue::Bool(state.app.is_pm_dirty())),
         ("routes", JsonValue::Array(routes)),
+        ("recentChat", JsonValue::Array(recent_chat)),
         ("view", view_node_to_json(&view_node)),
     ]);
     write_json_response(stream, "200 OK", &body);
 }
 
 #[cfg(feature = "mia-gui")]
-fn serve_sse_snapshot(stream: &mut TcpStream, state: &MirrorRuntime) {
-    let view_node = state.app.project_view_node();
-    let payload = view_node_to_json(&view_node).to_compact_string();
+fn serve_sse_events(stream: &mut TcpStream, state: &MirrorRuntime, req: &ParsedHttpRequest) {
+    let last_event_id = req
+        .headers
+        .get("last-event-id")
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    let events = state.sse_ring.events_since(last_event_id);
     let header = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: text/event-stream; charset=utf-8\r\n",
@@ -559,8 +586,86 @@ fn serve_sse_snapshot(stream: &mut TcpStream, state: &MirrorRuntime) {
         "Connection: close\r\n\r\n"
     );
     let _ = stream.write_all(header.as_bytes());
-    let _ = write!(stream, "event: view\ndata: {payload}\n\n");
+    for record in events {
+        let _ = stream.write_all(record.format_wire().as_bytes());
+    }
     let _ = stream.flush();
+}
+
+#[cfg(feature = "mia-gui")]
+fn parse_chat_payload(body: &[u8]) -> Result<(String, String), String> {
+    let raw = std::str::from_utf8(body).map_err(|_| "chat body must be valid UTF-8")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty /chat body".to_string());
+    }
+    let val = parse_json(trimmed).map_err(|e| format!("invalid JSON body: {e}"))?;
+    let sender = val
+        .get("sender")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "missing string 'sender' field".to_string())?;
+    let text = val
+        .get("text")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "missing string 'text' field".to_string())?;
+    Ok((sender.to_string(), text.to_string()))
+}
+
+#[cfg(feature = "mia-gui")]
+fn serve_chat_post(stream: &mut TcpStream, state: &mut MirrorRuntime, req: &ParsedHttpRequest) {
+    if let Err(reason) = validate_dispatch_headers(&req.headers) {
+        write_json_response(
+            stream,
+            "403 Forbidden",
+            &j_obj([
+                ("ok", JsonValue::Bool(false)),
+                ("error", JsonValue::Str(reason.to_string())),
+            ]),
+        );
+        return;
+    }
+
+    let (sender, text) = match parse_chat_payload(&req.body) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                &j_obj([
+                    ("ok", JsonValue::Bool(false)),
+                    ("error", JsonValue::Str(msg)),
+                ]),
+            );
+            return;
+        }
+    };
+
+    match state.sse_ring.push_chat(&sender, &text, false) {
+        Ok((_record, msg)) => {
+            state.chat_messages = state.chat_messages.saturating_add(1);
+            let resp = j_obj([
+                ("ok", JsonValue::Bool(true)),
+                (
+                    "id",
+                    JsonValue::Int(i64::try_from(msg.id).unwrap_or(i64::MAX)),
+                ),
+                ("sender", JsonValue::Str(msg.sender)),
+                ("text", JsonValue::Str(msg.text)),
+                ("is_local", JsonValue::Bool(msg.is_local)),
+            ]);
+            write_json_response(stream, "200 OK", &resp);
+        }
+        Err(err) => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                &j_obj([
+                    ("ok", JsonValue::Bool(false)),
+                    ("error", JsonValue::Str(err.to_string())),
+                ]),
+            );
+        }
+    }
 }
 
 #[cfg(feature = "mia-gui")]
@@ -763,6 +868,8 @@ fn serve_dispatch_post(
                 }
                 Ok(false) | Err(_) => false,
             };
+            let latest_view = state.app.project_view_node();
+            let _ = state.sse_ring.push_view(&latest_view);
             let active_tab =
                 mia_gui::app_runner::overlays::tool_tab_title(state.app.focused_space());
             let resp = j_obj([
@@ -922,22 +1029,97 @@ mod tests {
             assert!(html_resp.contains("EventSource"));
             assert!(html_resp.contains("data-il-route=\"tab/studio\""));
 
-            // 2. GET /events returns SSE event: view snapshot and closes cleanly.
+            // 2. GET /events returns SSE event: view snapshot with id: 1 and closes cleanly.
             let sse_resp = send_raw_http(
                 addr,
                 &format!("GET /events HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
             )?;
             assert!(sse_resp.starts_with("HTTP/1.1 200 OK\r\n"));
             assert!(sse_resp.contains("text/event-stream"));
+            assert!(sse_resp.contains("id: 1\n"));
             assert!(sse_resp.contains("event: view\n"));
 
-            // 3. GET /view.json returns JSON snapshot.
+            // 3. GET /view.json returns JSON snapshot with latestEventId and recentChat.
             let view_resp = send_raw_http(
                 addr,
                 &format!("GET /view.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
             )?;
             assert!(view_resp.starts_with("HTTP/1.1 200 OK\r\n"));
             assert!(view_resp.contains("\"activeTab\":\"1: Code\""));
+            assert!(view_resp.contains("\"latestEventId\":1"));
+            assert!(view_resp.contains("\"recentChat\":[]"));
+            Ok(())
+        }
+
+        fn send_chat_post(addr: SocketAddr, origin: &str, body: &str) -> Result<String, String> {
+            send_raw_http(
+                addr,
+                &format!(
+                    "POST /chat HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        }
+
+        fn assert_mirror_chat_and_sse_replay(addr: SocketAddr) -> Result<(), String> {
+            let local_origin = format!("http://{addr}");
+
+            // 9. POST /chat with external Origin -> 403 Forbidden.
+            let evil_chat = send_chat_post(
+                addr,
+                "https://evil.example",
+                r#"{"sender":"attacker","text":"nope"}"#,
+            )?;
+            assert!(evil_chat.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+            // 10. POST /chat with loopback Origin -> 200 OK JSON with assigned id.
+            let chat_resp = send_chat_post(
+                addr,
+                &local_origin,
+                r#"{"sender":"remote-peer","text":"hello from mirror"}"#,
+            )?;
+            assert!(chat_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+            let (_, body_raw) = chat_resp
+                .split_once("\r\n\r\n")
+                .ok_or("missing HTTP body separator on /chat")?;
+            let chat_json = parse_json(body_raw).map_err(|e| e.to_string())?;
+            assert_eq!(chat_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+            let chat_id = chat_json
+                .get("id")
+                .and_then(JsonValue::as_i64)
+                .ok_or("missing chat id")?;
+            assert_eq!(chat_id, 4);
+            assert_eq!(
+                chat_json.get("sender").and_then(JsonValue::as_str),
+                Some("remote-peer")
+            );
+            assert_eq!(
+                chat_json.get("is_local").and_then(JsonValue::as_bool),
+                Some(false)
+            );
+
+            // 11. GET /events with Last-Event-ID: 2 returns ONLY events 3 (view) and 4 (chat).
+            let replay_resp = send_raw_http(
+                addr,
+                &format!(
+                    "GET /events HTTP/1.1\r\nHost: {addr}\r\nLast-Event-ID: 2\r\nConnection: close\r\n\r\n"
+                ),
+            )?;
+            assert!(replay_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(!replay_resp.contains("id: 1\n"));
+            assert!(!replay_resp.contains("id: 2\n"));
+            assert!(replay_resp.contains("id: 3\nevent: view\n"));
+            assert!(replay_resp.contains("id: 4\nevent: chat\n"));
+            assert!(replay_resp.contains("hello from mirror"));
+
+            // 12. GET /view.json reflects latestEventId=4 and recentChat entry.
+            let view_after = send_raw_http(
+                addr,
+                &format!("GET /view.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            )?;
+            assert!(view_after.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(view_after.contains("\"latestEventId\":4"));
+            assert!(view_after.contains("\"sender\":\"remote-peer\""));
             Ok(())
         }
 
@@ -1019,7 +1201,7 @@ mod tests {
                 off_root: true,
                 bind: addr.to_string(),
                 tab: GuiTabChoice::Code,
-                max_requests: Some(8),
+                max_requests: Some(12),
                 as_json: true,
             };
             let repo_bg = repo.clone();
@@ -1030,13 +1212,15 @@ mod tests {
 
             assert_mirror_read_endpoints(addr)?;
             assert_mirror_dispatch_endpoints(addr, &repo)?;
+            assert_mirror_chat_and_sse_replay(addr)?;
 
             let summary = server
                 .join()
                 .map_err(|_| "web-mirror server thread panicked".to_string())??;
-            assert_eq!(summary.requests_served, 8);
+            assert_eq!(summary.requests_served, 12);
             assert_eq!(summary.dispatches_applied, 2);
             assert_eq!(summary.pm_auto_saves, 1);
+            assert_eq!(summary.chat_messages, 1);
             assert_eq!(summary.active_tab, "6: Studio");
             assert!(summary.off_root);
 
