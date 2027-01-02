@@ -9,6 +9,7 @@
 pub mod pool_router;
 pub mod protocol;
 pub mod supervisor;
+pub mod transcript_log;
 
 pub use pool_router::{
     HelperPoolConfig, HelperPoolHealthSnapshot, HelperPoolRouter, HelperSlotState, HelperSlotStatus,
@@ -20,6 +21,9 @@ pub use protocol::{
 };
 pub use supervisor::{
     CrashRecord, ExchangeRegion, HelperBlocklist, HelperSupervisor, MAX_CONSECUTIVE_CRASHES,
+};
+pub use transcript_log::{
+    HelperTranscriptEntry, HelperTranscriptLog, MAX_TRANSCRIPT_ENTRIES, TranscriptReplayVerdict,
 };
 
 /// Returns the canonical crate identifier for the Ring-2 helper host crate.

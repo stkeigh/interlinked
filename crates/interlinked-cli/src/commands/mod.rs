@@ -199,7 +199,7 @@ COMMANDS:
   quotient        Audit catalog primitives/specializations coverage or ingest external SKILL.md (--target, --audit, --ingest, --json)
   cortex          Inspect ILCX cortex.bin status, replay topological commits, run dream consolidation, or sync peer deltas (status | replay | dream | sync)
   cbom            Emit CycloneDX 1.6 Cryptographic Bill of Materials (--target, --json)
-  drongo          Manage Drongo CST/CAS workspace, DAW layers, SCC unbraiding, and green OpLog (init | status | layer | unbraid | rewind | test | shadows | save | sync | detach-git | attach-git)
+  drongo          Manage Drongo CST/CAS workspace, DAW layers, SCC unbraiding, DAG queries, and green OpLog (init | status | layer | unbraid | rewind | test | shadows | save | sync | detach-git | attach-git | dag-demo)
   lsp             Serve Content-Length framed stdio JSON-RPC 2.0 Language Server (--target, --once)
   acp-proxy       Intercept Agent Client Protocol JSON-RPC 2.0 stdio frames inside OS sandbox (--target, --dry-run, --json -- <agent-cmd>)
   daemon          Manage workspace-multiplexed daemon state and TCP IPC router (status | ping | run-once | serve | call) (--target, --addr, --ipc, --max-requests, --json)
@@ -213,7 +213,7 @@ COMMANDS:
   collab          Run live PQ XQF3 UDP collaborative chat, BLAKE3 file transfer, and SSE bridge demos with Esc kill-switch (loopback-demo | sse-bridge-demo | host | send) (--bind, --out-dir, --max-events, --host, --message, --file, --channel, --json)
   web-mirror      Serve loopback-only live HTTP/1.1 + Last-Event-ID SSE mirror, /chat, /collab/file, and /collab/files of Mia workstation with RemotePeer DispatchRouter (--target, --off-root, --bind, --tab, --max-requests, --json)
   plan            Build deterministic Tier-1/2/3 harness task plan with verification gates and token-budgeted skills (--task, --paths, --target, --off-root, --max-tokens, --max-skills, --json)
-  creative        Run deterministic SVG, IDML, PNG/PPM, CAD DXF R12, or multi-page PDF COS round-trip demos (svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo | png-roundtrip-demo | dxf-roundtrip-demo | idml-spreads-demo) (--pages, --json)
+  creative        Run deterministic SVG, affine transform, IDML, PNG/PPM, CAD DXF R12, or multi-page PDF COS round-trip demos (svg-demo | transform-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo | png-roundtrip-demo | dxf-roundtrip-demo | idml-spreads-demo) (--pages, --json)
   schema          Emit JSON Schema Draft 2020-12 for CLI commands (--command <name>)
   help            Show this usage guide",
         version = interlinked_core::VERSION

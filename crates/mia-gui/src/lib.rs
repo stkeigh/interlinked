@@ -18,7 +18,8 @@ pub mod space_terminal;
 pub mod space_vcs;
 
 pub use app_runner::view_projection::{
-    ROUTE_CREATIVE_EXPORT_DXF, ROUTE_CREATIVE_EXPORT_PNG, ROUTE_CREATIVE_EXPORT_SVG,
+    ROUTE_COMMAND_SPRINT_DIGEST, ROUTE_CREATIVE_EXPORT_DXF, ROUTE_CREATIVE_EXPORT_PNG,
+    ROUTE_CREATIVE_EXPORT_SVG, ROUTE_CREATIVE_EXPORT_WAV,
 };
 pub use app_runner::{
     MAX_VCS_DIFF_HUNKS, MAX_VCS_DIFF_PREVIEW_LINES, PendingVcsAction, SplitterDragState,

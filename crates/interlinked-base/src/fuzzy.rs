@@ -383,6 +383,247 @@ fn unicode_position_bonus(chars: &[char], idx: usize) -> i32 {
     }
 }
 
+/// Pre-parsed query for repeated [`FuzzyTraceScratch::score_with_positions`] calls.
+pub(crate) struct FuzzyQuery {
+    chars: Vec<char>,
+    lower: Vec<char>,
+    is_ascii: bool,
+}
+
+impl FuzzyQuery {
+    pub(crate) fn new(query: &str) -> Self {
+        let chars: Vec<char> = query.chars().collect();
+        let lower: Vec<char> = chars.iter().copied().map(lower_char).collect();
+        Self {
+            chars,
+            lower,
+            is_ascii: query.is_ascii(),
+        }
+    }
+}
+
+/// Reusable DP and traceback buffers for single-candidate scoring with match positions.
+#[derive(Default)]
+pub(crate) struct FuzzyTraceScratch {
+    cand_chars: Vec<char>,
+    cand_lower: Vec<char>,
+    bonuses: Vec<i32>,
+    dp_match: Vec<i32>,
+    next_match: Vec<i32>,
+    back: Vec<usize>,
+}
+
+impl FuzzyTraceScratch {
+    /// Scores `candidate` against `query` using the same affine-gap Smith-Waterman
+    /// recurrence as [`fuzzy_match_items`], returning `(score, matched_char_positions)`.
+    pub(crate) fn score_with_positions(
+        &mut self,
+        query: &FuzzyQuery,
+        candidate: &str,
+    ) -> Option<(i32, Vec<usize>)> {
+        if query.lower.is_empty() {
+            return Some((0, Vec::new()));
+        }
+        if !self.prepare_candidate(query, candidate) {
+            return None;
+        }
+
+        let m = query.lower.len();
+        let n = self.cand_chars.len();
+        self.back.clear();
+        self.back.resize(m * n, 0);
+        self.init_first_row(query.chars[0], query.lower[0]);
+
+        for i in 1..m {
+            self.step_row(i, query.chars[i], query.lower[i]);
+            std::mem::swap(&mut self.dp_match, &mut self.next_match);
+        }
+
+        let (end_col, best_score) = find_best_end(&self.dp_match, m - 1)?;
+        let positions = backtrack_positions(&self.back, n, m, end_col);
+        Some((best_score, positions))
+    }
+
+    fn prepare_candidate(&mut self, query: &FuzzyQuery, candidate: &str) -> bool {
+        self.cand_chars.clear();
+        self.cand_chars.extend(candidate.chars());
+        let n = self.cand_chars.len();
+        if query.lower.len() > n {
+            return false;
+        }
+
+        self.cand_lower.clear();
+        self.cand_lower
+            .extend(self.cand_chars.iter().copied().map(lower_char));
+
+        if !has_char_subsequence(&query.lower, &self.cand_lower) {
+            return false;
+        }
+
+        self.bonuses.clear();
+        if query.is_ascii && candidate.is_ascii() && candidate.len() <= STACK_CAND_CAP {
+            let bytes = candidate.as_bytes();
+            for j in 0..n {
+                self.bonuses.push(ascii_position_bonus(bytes, j));
+            }
+        } else {
+            for j in 0..n {
+                self.bonuses
+                    .push(unicode_position_bonus(&self.cand_chars, j));
+            }
+        }
+        true
+    }
+
+    fn init_first_row(&mut self, q0_orig: char, q0_lo: char) {
+        let n = self.cand_chars.len();
+        self.dp_match.clear();
+        self.dp_match.resize(n, NEG_INF);
+
+        for j in 0..n {
+            if self.cand_lower[j] == q0_lo {
+                let lead_pen = (j as i32).min(MAX_LEADING_PENALTY);
+                let case_b = if self.cand_chars[j] == q0_orig {
+                    BONUS_EXACT_CASE
+                } else {
+                    0
+                };
+                self.dp_match[j] = SCORE_MATCH + self.bonuses[j] + case_b - lead_pen;
+            }
+        }
+    }
+
+    fn step_row(&mut self, row_i: usize, qi_orig: char, qi_lo: char) {
+        let n = self.cand_chars.len();
+        self.next_match.clear();
+        self.next_match.resize(n, NEG_INF);
+        let row_offset = row_i * n;
+        let mut gap_acc = NEG_INF;
+        let mut gap_src = 0usize;
+
+        for j in row_i..n {
+            if j > row_i {
+                (gap_acc, gap_src) =
+                    advance_gap_with_src(self.dp_match[j - 2], j - 2, gap_acc, gap_src);
+            }
+            if self.cand_lower[j] == qi_lo {
+                let case_b = if self.cand_chars[j] == qi_orig {
+                    BONUS_EXACT_CASE
+                } else {
+                    0
+                };
+                let (score, pred) = eval_cell_with_pred(
+                    self.dp_match[j - 1],
+                    gap_acc,
+                    gap_src,
+                    j,
+                    self.bonuses[j],
+                    case_b,
+                );
+                self.next_match[j] = score;
+                self.back[row_offset + j] = pred;
+            }
+        }
+    }
+}
+
+fn has_char_subsequence(q_lower: &[char], cand_lower: &[char]) -> bool {
+    let mut qi = 0usize;
+    for &cl in cand_lower {
+        if cl == q_lower[qi] {
+            qi += 1;
+            if qi == q_lower.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn advance_gap_with_src(
+    newly_gapped_match: i32,
+    newly_gapped_col: usize,
+    existing_gap: i32,
+    existing_src: usize,
+) -> (i32, usize) {
+    let open = if newly_gapped_match > NEG_INF {
+        newly_gapped_match - PENALTY_GAP_OPEN
+    } else {
+        NEG_INF
+    };
+    let ext = if existing_gap > NEG_INF {
+        existing_gap - PENALTY_GAP_EXTEND
+    } else {
+        NEG_INF
+    };
+    if open >= ext {
+        (open, newly_gapped_col)
+    } else {
+        (ext, existing_src)
+    }
+}
+
+#[inline]
+fn eval_cell_with_pred(
+    prev_diag: i32,
+    gap_acc: i32,
+    gap_src: usize,
+    j: usize,
+    pos_bonus: i32,
+    case_bonus: i32,
+) -> (i32, usize) {
+    let consec = if prev_diag > NEG_INF {
+        prev_diag + SCORE_MATCH + BONUS_CONSECUTIVE + pos_bonus.max(0) / 2
+    } else {
+        NEG_INF
+    };
+    let gapped = if gap_acc > NEG_INF {
+        gap_acc + SCORE_MATCH + pos_bonus
+    } else {
+        NEG_INF
+    };
+    if consec >= gapped {
+        let score = if consec > NEG_INF {
+            consec + case_bonus
+        } else {
+            NEG_INF
+        };
+        (score, j - 1)
+    } else {
+        (gapped + case_bonus, gap_src)
+    }
+}
+
+fn find_best_end(last_row: &[i32], start_col: usize) -> Option<(usize, i32)> {
+    let mut best_col = start_col;
+    let mut best_score = NEG_INF;
+    for (j, &score) in last_row.iter().enumerate().skip(start_col) {
+        if score >= best_score {
+            best_score = score;
+            best_col = j;
+        }
+    }
+    (best_score > NEG_INF / 2).then_some((best_col, best_score))
+}
+
+fn backtrack_positions(
+    back: &[usize],
+    width: usize,
+    query_len: usize,
+    end_col: usize,
+) -> Vec<usize> {
+    let mut positions = vec![0usize; query_len];
+    let mut cur_col = end_col;
+    for row in (0..query_len).rev() {
+        positions[row] = cur_col;
+        if row > 0 {
+            cur_col = back[row * width + cur_col];
+        }
+    }
+    positions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

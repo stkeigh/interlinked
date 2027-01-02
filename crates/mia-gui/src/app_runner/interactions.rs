@@ -279,9 +279,10 @@ impl WorkstationApp {
         }
     }
 
-    /// Triggers a deterministic pure Sans-I/O export (`PNG`, `SVG`, or `DXF R12`) of the active
-    /// `SpaceCreative` viewport, caches the cloned artifact in [`Self::last_creative_export`],
-    /// emits [`NotifierMask::ND_CREATIVE`], and updates [`Self::status_banner`].
+    /// Triggers a deterministic pure Sans-I/O export (`PNG`, `SVG`, `DXF R12`, or `WAV PCM16`) of
+    /// the active `SpaceCreative` viewport, caches the cloned artifact in
+    /// [`Self::last_creative_export`], emits [`NotifierMask::ND_CREATIVE`], and updates
+    /// [`Self::status_banner`].
     pub fn trigger_creative_export(
         &mut self,
         kind: CreativeExportKind,
@@ -298,6 +299,7 @@ impl WorkstationApp {
                 .export_svg_document(256, 256)
                 .map_err(|e| e.to_string()),
             CreativeExportKind::Dxf => self.shell.creative.export_dxf_r12(),
+            CreativeExportKind::Wav => self.shell.creative.export_wav_pcm16(44_100, 100),
         };
         match result {
             Ok(artifact) => {
@@ -1016,5 +1018,42 @@ mod tests {
             );
         }
         assert_ne!(blake3_hash(app.framebuffer_rgba8()), hash_initial);
+    }
+
+    #[test]
+    fn creative_w_key_exports_wav_and_updates_banner_framebuffer_and_view_node() {
+        let none = ModifiersState::default();
+        let mut app = WorkstationApp::new_tabbed([1280, 720]);
+        app.switch_tab(SpaceKind::Creative);
+        run_step(
+            &mut app,
+            "cr-wav-init",
+            &[vec![WindowEvent::RedrawRequested]],
+        );
+        let hash_initial = blake3_hash(app.framebuffer_rgba8());
+
+        run_step(
+            &mut app,
+            "cr-wav-key",
+            &[vec![WindowEvent::Key {
+                code: KeyCode::Char('w'),
+                pressed: true,
+                modifiers: none,
+            }]],
+        );
+
+        let art = app.take_last_creative_export();
+        assert_eq!(art.as_ref().map(|a| a.kind), Some(CreativeExportKind::Wav));
+        assert!(app.status_banner.contains("wav 44100Hz 100ms 17684B"));
+        assert!(
+            app.shell
+                .creative
+                .last_export_summary()
+                .is_some_and(|s| s == "wav 44100Hz 100ms 17684B")
+        );
+        assert_ne!(blake3_hash(app.framebuffer_rgba8()), hash_initial);
+
+        let html = app.render_html_snapshot();
+        assert!(html.contains("export=wav 44100Hz 100ms 17684B"));
     }
 }

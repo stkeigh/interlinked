@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use drongo_cas::{CasStore, ObjectId};
 use drongo_fs::{DiscoveredWorkspace, WorkspaceMode, WorkspaceOpener};
 use drongo_git::BridgeMap;
-use drongo_graph::{LayerTrack, unbraid_dirty_edits, unbraid_with_loc_budget};
+use drongo_graph::{
+    CommitTopology, LayerTrack, compute_branch_divergence, find_merge_base,
+    preview_layer_composition, rev_walk_bounded, unbraid_dirty_edits, unbraid_with_loc_budget,
+};
 use drongo_mesh::{
     DEFAULT_STUN_ENDPOINT, GossipSketchTracker, LAN_MULTICAST_IPV4, LAN_MULTICAST_PORT,
     loopback_mesh_roundtrip,
@@ -94,7 +97,7 @@ fn parse_drongo_args(args: &[String]) -> Result<DrongoCliArgs, String> {
     }
     if out.action.is_empty() {
         return Err(
-            "drongo requires subcommand: init|status|layer|unbraid|rewind|test|shadows|save|sync|detach-git|attach-git"
+            "drongo requires subcommand: init|status|layer|unbraid|rewind|test|shadows|save|sync|detach-git|attach-git|dag-demo"
                 .to_string(),
         );
     }
@@ -118,8 +121,40 @@ fn dispatch_drongo_subcommand(root: &Path, args: &DrongoCliArgs) -> Result<JsonV
         "sync" => drongo_sync(root),
         "detach-git" => drongo_detach_git(root),
         "attach-git" => drongo_attach_git(root),
+        "dag-demo" => drongo_dag_demo(),
         other => Err(format!("unknown drongo subcommand '{other}'")),
     }
+}
+
+fn drongo_dag_demo() -> Result<JsonValue, String> {
+    // Diamond DAG: 0 (root) <- 1 (base) <- {2 (feat), 3 (upstream)} <- 4 (feat-tip)
+    let oids: Vec<[u8; 20]> = (0u8..5).map(|i| [i + 1; 20]).collect();
+    let parents = vec![vec![], vec![0], vec![1], vec![1], vec![2]];
+    let topo = CommitTopology::from_commits(&oids, &parents);
+    let merge_base = find_merge_base(&topo, 4, 3);
+    let div = compute_branch_divergence(&topo, 4, 3);
+    let walk = rev_walk_bounded(&topo, 4, 8);
+    let layer_preview =
+        preview_layer_composition(&[make_empty_track("feat-a"), make_empty_track("feat-b")]);
+    Ok(j_obj([
+        (
+            "ok",
+            JsonValue::Bool(merge_base == Some(1) && div.ahead == 2 && div.behind == 1),
+        ),
+        ("mode", JsonValue::Str("dag-demo".to_string())),
+        ("commitCount", j_usize(topo.commit_count())),
+        (
+            "mergeBaseRow",
+            merge_base.map_or(JsonValue::Null, |r| {
+                JsonValue::Int(i64::try_from(r).unwrap_or(0))
+            }),
+        ),
+        ("ahead", j_usize(div.ahead)),
+        ("behind", j_usize(div.behind)),
+        ("walkLen", j_usize(walk.len())),
+        ("layerCount", j_usize(layer_preview.layer_count)),
+        ("layerClean", JsonValue::Bool(layer_preview.clean)),
+    ]))
 }
 
 fn mode_label(mode: &WorkspaceMode) -> &'static str {
@@ -873,5 +908,18 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn drongo_dag_demo_reports_diamond_lca_and_divergence() {
+        let res = drongo_dag_demo().unwrap();
+        assert_eq!(res.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(res.get("mergeBaseRow").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(res.get("ahead").and_then(JsonValue::as_i64), Some(2));
+        assert_eq!(res.get("behind").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(
+            res.get("layerClean").and_then(JsonValue::as_bool),
+            Some(true)
+        );
     }
 }

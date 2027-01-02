@@ -10,6 +10,7 @@
 pub mod ast_vm;
 pub mod audio_haptics;
 pub mod crypto_pqc;
+pub mod evidence_bundle;
 pub mod refactor_bisimulation;
 pub mod typestate;
 
@@ -25,6 +26,10 @@ use interlinked_core::util::{atomic_write_lf, canonicalize_confined};
 pub use ast_vm::{AstGateOutcome, AstGateRule, AstPredicate, MAX_PREDICATES, evaluate_ast_gate};
 pub use audio_haptics::scan_multisensory_hazards;
 pub use crypto_pqc::scan_pqc_hazards;
+pub use evidence_bundle::{
+    EVIDENCE_BUNDLE_SCHEMA_VERSION, GateEvidenceBundle, GateEvidenceItem, GateVerdictKind,
+    RatchetCheckReport, build_evidence_bundle, check_monotonic_ratchet, evidence_bundle_to_json,
+};
 pub use refactor_bisimulation::{
     FOUR_SLICE_ADVISORY_CHAIN, RefactorLease, STACKED_SLICE_LOC_CEILING, STACKED_SLICE_MIN_MODULES,
     hash_assertion_lines, verify_stop_gate,

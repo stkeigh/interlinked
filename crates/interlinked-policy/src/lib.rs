@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audit_sim;
 pub mod auto_classifier;
 pub mod command_guard;
 mod control_plane;
@@ -20,6 +21,10 @@ use std::collections::BTreeMap;
 use interlinked_core::config::{AutonomyLevel, RepoConfig};
 use interlinked_core::json::JsonValue;
 
+pub use audit_sim::{
+    PolicyDeltaKind, PolicyShadowReport, PolicySimCase, PolicySimDiffEntry,
+    policy_shadow_report_to_json, policy_shadow_report_to_markdown, simulate_policy_shadow_diff,
+};
 pub use auto_classifier::{
     AUTO_DENIAL_CONSECUTIVE_LIMIT, AUTO_DENIAL_TOTAL_LIMIT, AutoClassifierVerdict,
     AutoDenialTracker, PriorToolSignature, ProseStrippedClassifierContext, RawTranscriptTurn,

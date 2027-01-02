@@ -3,6 +3,7 @@
 //! - [`ring`]: FilmCraft `#![forbid(unsafe_code)]` wait-free SPSC `AtomicU32` audio ring.
 //! - [`clock`]: Universal rational-tick (`254.016 GHz`) [`PlaybackClock`] with 1-second
 //!   stall failover and click-free [`GainRamp`].
+//! - [`envelope_eq`]: Click-free [`AdsrEnvelope`] generator and 3-band RBJ [`ThreeBandEq`].
 //! - [`synth_filter`]: Zero-dependency [`PolyBlepOsc`], Cytomic [`TptSvf`], RBJ [`Biquad`],
 //!   iterative Cooley-Tukey [`fft_radix2_in_place`], and BS.1770 [`LoudnessMeter`].
 //! - [`wav_io`]: Pure-Rust RIFF WAVE (`PCM16` and `IEEE_FLOAT` 32-bit) encoder and fail-closed
@@ -13,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod envelope_eq;
 pub mod mixer;
 pub mod ring;
 pub mod synth_filter;
@@ -21,6 +23,7 @@ pub mod wav_io;
 pub use clock::{
     AUDIO_STALL_FAILOVER_MS, ClockSource, DEFAULT_GAIN_RAMP_SAMPLES, GainRamp, PlaybackClock,
 };
+pub use envelope_eq::{AdsrEnvelope, AdsrParams, AdsrStage, ThreeBandEq, ThreeBandEqParams};
 pub use mixer::{MixReport, MixTrack, mix_tracks_stereo, soft_limit_sample};
 pub use ring::AudioRing;
 pub use synth_filter::{

@@ -75,7 +75,7 @@ pub(super) fn emit_creative_nav_labels(
     single_line_row(ui, 16.0, "Arrows: Nudge", 11.0, 0x8AAD_F4FF);
     single_line_row(ui, 16.0, "[ / ]: Step Tick", 11.0, 0x8AAD_F4FF);
     single_line_row(ui, 16.0, "Ctrl+Z/Y | Ctrl+S", 11.0, 0x8AAD_F4FF);
-    single_line_row(ui, 16.0, "P: PNG | V: SVG | D: DXF", 11.0, 0x98C3_79FF);
+    single_line_row(ui, 16.0, "P:PNG V:SVG D:DXF W:WAV", 11.0, 0x98C3_79FF);
 }
 
 /// Renders a floating legible HUD over `SpaceCreative`'s main viewport without occluding

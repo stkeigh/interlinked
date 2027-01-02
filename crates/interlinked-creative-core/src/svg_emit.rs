@@ -147,7 +147,7 @@ fn line_to_midpoint_quad(p0: Point2, p2: Point2) -> QuadBez {
     QuadBez::new(p0, p0.lerp(p2, 0.5), p2)
 }
 
-fn format_quads_path_data(quads: &[QuadBez]) -> String {
+pub(crate) fn format_quads_path_data(quads: &[QuadBez]) -> String {
     let mut d = String::with_capacity(quads.len() * 32);
     let mut prev_end: Option<Point2> = None;
 
@@ -178,11 +178,11 @@ fn format_quads_path_data(quads: &[QuadBez]) -> String {
     d
 }
 
-fn sanitize_coord(v: f64) -> f64 {
+pub(crate) fn sanitize_coord(v: f64) -> f64 {
     if !v.is_finite() || v == 0.0 { 0.0 } else { v }
 }
 
-fn escape_xml_attr(input: &str) -> String {
+pub(crate) fn escape_xml_attr(input: &str) -> String {
     let mut escaped = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

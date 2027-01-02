@@ -21,10 +21,11 @@ use interlinked_core::json::JsonValue;
 use interlinked_creative_core::color_cms::OkLch;
 use interlinked_creative_core::pdf_cos::{CosObj, append_incremental_update};
 use interlinked_creative_core::{
-    HarmonyScheme, MAX_PDF_PAGES, MAX_SVG_PATH_COMMANDS, PdfPageSpec, RgbaImage,
-    build_multipage_pdf_cos, decode_png_rgba8, emit_svg_document_from_quads, encode_png_rgba8,
-    encode_ppm_p6, flatten_svg_path_to_quads, generate_oklch_harmony, parse_multipage_pdf_cos,
-    parse_svg_path_bounded, verify_png_chunks,
+    Affine2D, HarmonyScheme, MAX_PDF_PAGES, MAX_SVG_PATH_COMMANDS, PdfPageSpec, RgbaImage,
+    build_multipage_pdf_cos, compute_quads_bounds, decode_png_rgba8, emit_svg_document_from_quads,
+    emit_transformed_svg_group, encode_png_rgba8, encode_ppm_p6, flatten_svg_path_to_quads,
+    generate_oklch_harmony, parse_multipage_pdf_cos, parse_svg_path_bounded, transform_quads,
+    verify_png_chunks,
 };
 use interlinked_crypto::blake3_hash;
 
@@ -62,6 +63,7 @@ enum CreativeSubcmd {
     PngRoundtrip,
     DxfRoundtrip,
     IdmlSpreads,
+    TransformDemo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,13 +154,14 @@ pub(crate) fn cmd_creative(args: &[String]) -> i32 {
         CreativeSubcmd::PngRoundtrip => execute_png_roundtrip_demo(parsed.as_json),
         CreativeSubcmd::DxfRoundtrip => execute_dxf_roundtrip_demo(parsed.as_json),
         CreativeSubcmd::IdmlSpreads => execute_idml_spreads_demo(parsed.as_json),
+        CreativeSubcmd::TransformDemo => execute_transform_demo(parsed.as_json),
     }
 }
 
 fn parse_creative_args(args: &[String]) -> Result<CreativeCliArgs, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
-            "creative requires subcommand: svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo | png-roundtrip-demo | dxf-roundtrip-demo | idml-spreads-demo"
+            "creative requires subcommand: svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo | png-roundtrip-demo | dxf-roundtrip-demo | idml-spreads-demo | transform-demo"
                 .to_string(),
         );
     };
@@ -194,9 +197,10 @@ fn parse_creative_args(args: &[String]) -> Result<CreativeCliArgs, String> {
         "png-roundtrip-demo" => CreativeSubcmd::PngRoundtrip,
         "dxf-roundtrip-demo" => CreativeSubcmd::DxfRoundtrip,
         "idml-spreads-demo" => CreativeSubcmd::IdmlSpreads,
+        "transform-demo" => CreativeSubcmd::TransformDemo,
         other => {
             return Err(format!(
-                "unknown creative subcommand '{other}' (expected svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo | png-roundtrip-demo | dxf-roundtrip-demo | idml-spreads-demo)"
+                "unknown creative subcommand '{other}' (expected svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo | png-roundtrip-demo | dxf-roundtrip-demo | idml-spreads-demo | transform-demo)"
             ));
         }
     };
@@ -974,6 +978,73 @@ fn execute_idml_spreads_demo(as_json: bool) -> i32 {
     if report.byte_identical { 0 } else { 1 }
 }
 
+fn affine_approx_identity(m: Affine2D, eps: f64) -> bool {
+    (m.a - 1.0).abs() <= eps
+        && m.b.abs() <= eps
+        && m.c.abs() <= eps
+        && (m.d - 1.0).abs() <= eps
+        && m.tx.abs() <= eps
+        && m.ty.abs() <= eps
+}
+
+fn build_transform_demo_json() -> Result<(JsonValue, String, bool), String> {
+    let cmds = parse_svg_path_bounded(SAMPLE_SVG_PATH, MAX_SVG_PATH_COMMANDS)
+        .map_err(|e| e.to_string())?;
+    let quads = flatten_svg_path_to_quads(&cmds, SAMPLE_SVG_TOLERANCE);
+    let xform = Affine2D::translate(16.0, 12.0)
+        .concat(Affine2D::rotate_rad(std::f64::consts::FRAC_PI_6))
+        .concat(Affine2D::scale(1.25, 0.85));
+    let invert_roundtrip_ok = xform
+        .try_invert()
+        .is_some_and(|inv| affine_approx_identity(xform.concat(inv), 1e-9));
+    let transformed = transform_quads(&quads, xform).map_err(|e| e.to_string())?;
+    let bounds =
+        compute_quads_bounds(&transformed).ok_or_else(|| "empty transformed bounds".to_string())?;
+    let svg = emit_transformed_svg_group(
+        SAMPLE_SVG_WIDTH,
+        SAMPLE_SVG_HEIGHT,
+        &quads,
+        xform,
+        SAMPLE_SVG_STROKE,
+    )
+    .map_err(|e| e.to_string())?;
+    let ok = invert_roundtrip_ok && svg.contains("matrix(");
+    let summary = format!(
+        "creative transform-demo: quads={} | invert_ok={invert_roundtrip_ok} | svg_bytes={} | bounds=({:.2},{:.2})-({:.2},{:.2})",
+        transformed.len(),
+        svg.len(),
+        bounds.min_x,
+        bounds.min_y,
+        bounds.max_x,
+        bounds.max_y
+    );
+    let out = j_obj([
+        ("ok", JsonValue::Bool(ok)),
+        ("subcommand", JsonValue::Str("transform-demo".to_string())),
+        ("invertRoundtripOk", JsonValue::Bool(invert_roundtrip_ok)),
+        ("quadCount", j_usize(transformed.len())),
+        ("svgBytes", j_usize(svg.len())),
+        ("boundsMinX", JsonValue::Float(bounds.min_x)),
+        ("boundsMinY", JsonValue::Float(bounds.min_y)),
+        ("boundsMaxX", JsonValue::Float(bounds.max_x)),
+        ("boundsMaxY", JsonValue::Float(bounds.max_y)),
+    ]);
+    Ok((out, summary, ok))
+}
+
+fn execute_transform_demo(as_json: bool) -> i32 {
+    let (json, summary, ok) = match build_transform_demo_json() {
+        Ok(res) => res,
+        Err(e) => return fail_err(&e),
+    };
+    if as_json {
+        println!("{}", json.to_pretty_string().trim_end());
+    } else {
+        println!("{summary}");
+    }
+    if ok { 0 } else { 1 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,6 +1251,25 @@ mod tests {
         assert_eq!(cmd_creative(&s(&["dxf-roundtrip-demo", "--json"])), 0);
         assert_eq!(cmd_creative(&s(&["idml-spreads-demo"])), 0);
         assert_eq!(cmd_creative(&s(&["idml-spreads-demo", "--json"])), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn creative_transform_demo_passes_in_human_and_json_modes() -> Result<(), String> {
+        let (json, summary, ok) = build_transform_demo_json()?;
+        assert!(ok);
+        assert!(summary.contains("invert_ok=true"));
+        assert_eq!(json.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            json.get("subcommand").and_then(JsonValue::as_str),
+            Some("transform-demo")
+        );
+        assert_eq!(
+            json.get("invertRoundtripOk").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(cmd_creative(&s(&["transform-demo"])), 0);
+        assert_eq!(cmd_creative(&s(&["transform-demo", "--json"])), 0);
         Ok(())
     }
 }

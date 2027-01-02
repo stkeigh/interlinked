@@ -1020,6 +1020,9 @@ impl WorkstationApp {
             KeyCode::Char('d' | 'D') => {
                 let _ = self.trigger_creative_export(CreativeExportKind::Dxf);
             }
+            KeyCode::Char('w' | 'W') => {
+                let _ = self.trigger_creative_export(CreativeExportKind::Wav);
+            }
             KeyCode::Tab => {
                 let next_tool = self.shell.creative.cycle_tool();
                 self.shell.emit_notifier(Notifier {

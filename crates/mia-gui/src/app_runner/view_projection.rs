@@ -5,18 +5,21 @@
 //! deterministically to HTML, ASCII TUI, and canonical JSON while enforcing origin, grant,
 //! autonomy, focus-epoch, and hardware `Esc` kill-switch gates.
 
+use std::collections::BTreeMap;
+
 use interlinked_core::json::JsonValue;
 use interlinked_dispatch::{
     AgentGrantFlags, DispatchRouter, RoutePolicy, RouteRequest, ViewNode, render_view_html,
     render_view_tui,
 };
-use interlinked_pm::MAX_FOCUS_WIP;
+use interlinked_pm::{MAX_FOCUS_WIP, compute_sprint_digest};
 use mia_ui::UiEngine;
 
 use super::WorkstationApp;
 use super::interactions::current_timestamp_ms;
 use super::overlays::tool_tab_title;
 use crate::planar_mesh::SpaceKind;
+use crate::rna_notifier::{Notifier, NotifierAction, NotifierMask};
 
 /// Canonical declarative route path switching to `1: Code`.
 pub const ROUTE_TAB_CODE: &str = "tab/code";
@@ -34,6 +37,8 @@ pub const ROUTE_TAB_STUDIO: &str = "tab/studio";
 pub const ROUTE_COMMAND_CAPTURE_IDEA: &str = "command/capture_idea";
 /// Canonical declarative route path promoting the newest unpromoted Command Centre idea.
 pub const ROUTE_COMMAND_PROMOTE_IDEA: &str = "command/promote_idea";
+/// Canonical declarative route path computing a Command Centre sprint digest summary.
+pub const ROUTE_COMMAND_SPRINT_DIGEST: &str = "command/sprint_digest";
 /// Canonical declarative route path toggling the top VCS unstaged/staged file.
 pub const ROUTE_VCS_TOGGLE_STAGE: &str = "vcs/toggle_stage";
 /// Hardware-local-only route path queueing a VCS commit for currently staged files.
@@ -48,6 +53,8 @@ pub const ROUTE_CREATIVE_EXPORT_PNG: &str = "creative/export_png";
 pub const ROUTE_CREATIVE_EXPORT_SVG: &str = "creative/export_svg";
 /// Canonical declarative route path exporting the active `SpaceCreative` CAD sketch as DXF R12.
 pub const ROUTE_CREATIVE_EXPORT_DXF: &str = "creative/export_dxf";
+/// Canonical declarative route path exporting a synthesized `SpaceCreative` stereo PCM16 WAV clip.
+pub const ROUTE_CREATIVE_EXPORT_WAV: &str = "creative/export_wav";
 /// Hardware-local-only route path toggling URSDP Live Share.
 pub const ROUTE_SHARE_TOGGLE: &str = "share/toggle";
 /// Hardware-local-only route path triggering the hardware `Esc` kill switch.
@@ -56,7 +63,7 @@ pub const ROUTE_SHARE_KILL_ESC: &str = "share/kill_esc";
 impl WorkstationApp {
     /// Projects the current [`WorkstationApp`] state into a deterministic, platform-agnostic
     /// [`ViewNode::Container`] capturing repo/tab/share chrome, VCS summary, Command Centre PM
-    /// summary, `SpaceCreative` viewport summary, framebuffer `CanvasViewport`, and all 16
+    /// summary, `SpaceCreative` viewport summary, framebuffer `CanvasViewport`, and all 18
     /// declarative [`ViewNode::ActionButton`] routes.
     #[must_use]
     pub fn project_view_node(&self) -> ViewNode {
@@ -135,13 +142,13 @@ impl WorkstationApp {
     }
 
     /// Builds a declarative [`DispatchRouter<WorkstationApp>`] wired with
-    /// [`WorkstationApp::project_view_node`] and all 17 workstation routes.
+    /// [`WorkstationApp::project_view_node`] and all 19 workstation routes.
     ///
     /// - Collaborative routes (`tab/*`, `command/capture_idea`, `command/promote_idea`,
-    ///   `vcs/toggle_stage`, `vcs/next_hunk`, `creative/export_*`) accept `HardwareLocal` or
-    ///   authorized `RemotePeer` principals carrying [`AgentGrantFlags::WRITE_FS`] and
-    ///   `autonomy_level >= 1`, and are blocked automatically when the router or hardware `Esc`
-    ///   kill switch is revoked.
+    ///   `command/sprint_digest`, `vcs/toggle_stage`, `vcs/next_hunk`, `creative/export_*`)
+    ///   accept `HardwareLocal` or authorized `RemotePeer` principals carrying
+    ///   [`AgentGrantFlags::WRITE_FS`] and `autonomy_level >= 1`, and are blocked automatically
+    ///   when the router or hardware `Esc` kill switch is revoked.
     /// - `vcs/commit_staged`, `vcs/set_commit_draft`, `share/toggle`, and `share/kill_esc`
     ///   require `HardwareLocal` authority.
     #[must_use]
@@ -165,6 +172,11 @@ impl WorkstationApp {
             ROUTE_COMMAND_PROMOTE_IDEA,
             collab_policy,
             handle_command_promote_idea,
+        );
+        router.register(
+            ROUTE_COMMAND_SPRINT_DIGEST,
+            collab_policy,
+            handle_command_sprint_digest,
         );
         router.register(
             ROUTE_VCS_TOGGLE_STAGE,
@@ -197,6 +209,11 @@ impl WorkstationApp {
             collab_policy,
             handle_creative_export_dxf,
         );
+        router.register(
+            ROUTE_CREATIVE_EXPORT_WAV,
+            collab_policy,
+            handle_creative_export_wav,
+        );
         router.register(ROUTE_SHARE_TOGGLE, hardware_only, handle_share_toggle);
         router.register(ROUTE_SHARE_KILL_ESC, hardware_only, handle_share_kill_esc);
         router
@@ -227,7 +244,7 @@ const fn share_badge_spec(app: &WorkstationApp) -> (&'static str, &'static str) 
 }
 
 fn build_action_buttons_container() -> ViewNode {
-    const ACTIONS: [(&str, &str); 16] = [
+    const ACTIONS: [(&str, &str); 18] = [
         ("1: Code", ROUTE_TAB_CODE),
         ("2: Drongo", ROUTE_TAB_DRONGO),
         ("3: Agent", ROUTE_TAB_AGENT),
@@ -236,6 +253,7 @@ fn build_action_buttons_container() -> ViewNode {
         ("6: Studio", ROUTE_TAB_STUDIO),
         ("Capture Idea", ROUTE_COMMAND_CAPTURE_IDEA),
         ("Promote Idea", ROUTE_COMMAND_PROMOTE_IDEA),
+        ("Sprint Digest", ROUTE_COMMAND_SPRINT_DIGEST),
         ("Toggle VCS Stage", ROUTE_VCS_TOGGLE_STAGE),
         ("Commit Staged", ROUTE_VCS_COMMIT_STAGED),
         ("Toggle Share", ROUTE_SHARE_TOGGLE),
@@ -244,6 +262,7 @@ fn build_action_buttons_container() -> ViewNode {
         ("Export PNG", ROUTE_CREATIVE_EXPORT_PNG),
         ("Export SVG", ROUTE_CREATIVE_EXPORT_SVG),
         ("Export DXF", ROUTE_CREATIVE_EXPORT_DXF),
+        ("Export WAV", ROUTE_CREATIVE_EXPORT_WAV),
     ];
     let children = ACTIONS
         .iter()
@@ -374,6 +393,31 @@ fn handle_command_promote_idea(
     Ok(format!("promoted work item {}", work_id.redact_for_log()))
 }
 
+fn handle_command_sprint_digest(
+    app: &mut WorkstationApp,
+    req: &RouteRequest,
+) -> Result<String, String> {
+    guard_remote_not_revoked(app, req)?;
+    let digest = compute_sprint_digest(app.command_controller.workspace(), &BTreeMap::new());
+    let summary = format!(
+        "Sprint: {}/{} ({}%) focus={}/{} wip_ok={}",
+        digest.kanban.done,
+        digest.total_items,
+        digest.completion_pct,
+        digest.focus_count,
+        digest.focus_cap,
+        digest.wip_compliant
+    );
+    app.status_banner.clone_from(&summary);
+    app.shell.emit_notifier(Notifier {
+        mask: NotifierMask::ND_COMMAND_CENTRE,
+        action: NotifierAction::PropertyMutated,
+        target: None,
+    });
+    app.overlay_dirty = true;
+    Ok(summary)
+}
+
 fn handle_vcs_toggle_stage(app: &mut WorkstationApp, req: &RouteRequest) -> Result<String, String> {
     guard_remote_not_revoked(app, req)?;
     match app.toggle_top_vcs_stage() {
@@ -477,6 +521,13 @@ fn handle_creative_export_dxf(
     export_creative_routed(app, req, crate::space_creative::CreativeExportKind::Dxf)
 }
 
+fn handle_creative_export_wav(
+    app: &mut WorkstationApp,
+    req: &RouteRequest,
+) -> Result<String, String> {
+    export_creative_routed(app, req, crate::space_creative::CreativeExportKind::Wav)
+}
+
 fn handle_share_toggle(app: &mut WorkstationApp, _req: &RouteRequest) -> Result<String, String> {
     let active = app.toggle_live_share();
     if active {
@@ -577,7 +628,7 @@ mod tests {
         let mut router = WorkstationApp::build_live_dispatch_router();
         let epoch = router.advance_focus_epoch();
 
-        assert_eq!(router.route_paths().len(), 17);
+        assert_eq!(router.route_paths().len(), 19);
         assert!(!app.is_pm_dirty());
 
         let remote = remote_principal(2, AgentGrantFlags::WRITE_FS);
@@ -956,6 +1007,8 @@ mod tests {
         assert!(initial_html.contains("data-il-route=\"creative/export_png\""));
         assert!(initial_html.contains("data-il-route=\"creative/export_svg\""));
         assert!(initial_html.contains("data-il-route=\"creative/export_dxf\""));
+        assert!(initial_html.contains("data-il-route=\"creative/export_wav\""));
+        assert!(initial_html.contains("Export WAV"));
 
         let routes = [
             (ROUTE_CREATIVE_EXPORT_PNG, CreativeExportKind::Png, "PNG "),
@@ -964,6 +1017,11 @@ mod tests {
                 ROUTE_CREATIVE_EXPORT_DXF,
                 CreativeExportKind::Dxf,
                 "DXF R12",
+            ),
+            (
+                ROUTE_CREATIVE_EXPORT_WAV,
+                CreativeExportKind::Wav,
+                "wav 44100Hz 100ms 17684B",
             ),
         ];
         for (route, kind, needle) in routes {
@@ -997,7 +1055,63 @@ mod tests {
         let blocked = router.dispatch(
             &mut app,
             RouteRequest {
-                path: ROUTE_CREATIVE_EXPORT_PNG.to_owned(),
+                path: ROUTE_CREATIVE_EXPORT_WAV.to_owned(),
+                principal: remote,
+                focus_epoch: epoch,
+                payload: JsonValue::Null,
+            },
+        );
+        assert!(matches!(blocked.status, RouteStatus::DeniedPolicy(_)));
+    }
+
+    #[test]
+    fn command_sprint_digest_route_computes_summary_and_enforces_kill_switch() {
+        let mut app = WorkstationApp::new_tabbed([1024, 600]);
+        let mut router = WorkstationApp::build_live_dispatch_router();
+        let epoch = router.advance_focus_epoch();
+        let remote = remote_principal(2, AgentGrantFlags::WRITE_FS);
+
+        let html = app.render_html_snapshot();
+        assert!(html.contains("data-il-route=\"command/sprint_digest\""));
+        assert!(html.contains("Sprint Digest"));
+
+        assert!(
+            app.capture_command_idea("Wave Z Idea", "Digest check", vec![], 1_000)
+                .is_ok()
+        );
+        assert!(app.promote_latest_command_idea().is_ok());
+        assert!(app.toggle_latest_command_focus().is_ok());
+        app.shell.bus.drain_all();
+
+        let out = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_COMMAND_SPRINT_DIGEST.to_owned(),
+                principal: remote,
+                focus_epoch: epoch,
+                payload: JsonValue::Null,
+            },
+        );
+        assert_eq!(out.status, RouteStatus::Ok);
+        let expected = "Sprint: 0/1 (0%) focus=1/3 wip_ok=true";
+        assert_eq!(out.audit_note, expected);
+        assert_eq!(app.status_banner, expected);
+        assert!(!app.shell.bus.is_empty());
+
+        let local = local_principal(0, AgentGrantFlags::NONE);
+        let _ = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_SHARE_KILL_ESC.to_owned(),
+                principal: local,
+                focus_epoch: epoch,
+                payload: JsonValue::Null,
+            },
+        );
+        let blocked = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_COMMAND_SPRINT_DIGEST.to_owned(),
                 principal: remote,
                 focus_epoch: epoch,
                 payload: JsonValue::Null,

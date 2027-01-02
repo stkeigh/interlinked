@@ -6,6 +6,7 @@
 pub mod atomic;
 pub mod cow;
 pub mod opener;
+pub mod tree_snapshot;
 
 use std::fmt;
 
@@ -19,6 +20,10 @@ pub use cow::{
     hardlink_or_copy_immutable, provision_cow_worktree_with_shared_caches,
 };
 pub use opener::{DiscoveredWorkspace, WorkspaceMode, WorkspaceOpener, convert_bare_worktree};
+pub use tree_snapshot::{
+    MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_FILES, SnapshotFileEntry, TreeDiffSummary,
+    WorkspaceTreeSnapshot, capture_tree_snapshot, diff_tree_snapshots,
+};
 
 /// Returns the canonical crate identifier.
 #[must_use]
