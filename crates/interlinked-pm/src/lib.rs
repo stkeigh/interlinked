@@ -6,12 +6,15 @@
 //! - [`blocks`]: AppFlowy-inspired block documents and a zero-copy [`WorkItemModel`]
 //!   adapter for `interlinked-model` `FilterProxy` and `SortProxy` Kanban/Table boards.
 //! - [`persist`]: Sans-I/O lossless JSON persistence for [`ProjectWorkspace`] and [`BlockDoc`].
+//! - [`sprint_analytics`]: Deterministic Kanban counts, cycle rollups, WIP compliance,
+//!   JSON export, and byte-bounded Markdown digests.
 
 #![forbid(unsafe_code)]
 
 pub mod blocks;
 pub mod ideas;
 pub mod persist;
+pub mod sprint_analytics;
 pub mod work;
 
 pub use blocks::{
@@ -19,6 +22,10 @@ pub use blocks::{
     ROLE_TITLE, WorkItemModel, work_item_state_label,
 };
 pub use ideas::{IdeaBoard, IdeaCard, IdeaCluster, PmError};
+pub use sprint_analytics::{
+    CycleSummary, KanbanCounts, SprintDigest, compute_sprint_digest, render_sprint_digest_markdown,
+    sprint_digest_to_json,
+};
 pub use work::{
     Cycle, FocusQueue, GoalOkr, MAX_FOCUS_WIP, Module, ProjectWorkspace, SymbolLink, WorkItem,
 };

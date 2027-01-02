@@ -5,13 +5,20 @@
 //!   per-output damage fanout and instant [`interlinked_surface_proto::HostKillSwitch`] virtual
 //!   output cutoff.
 //! - [`offload`]: Clean-room GTK4 `GskOffload` direct-scanout eligibility predicate.
+//! - [`damage_compose`]: Deterministic damage rect coalescing, front-to-back opaque occlusion
+//!   culling, trust-domain chrome border preservation, and instant kill-switch frame blanking.
 
 #![forbid(unsafe_code)]
 
+pub mod damage_compose;
 pub mod domain_frame;
 pub mod offload;
 pub mod surface_graph;
 
+pub use damage_compose::{
+    ComposedFramePlan, MAX_COMPOSED_DAMAGE_RECTS, SurfaceLayerRect, coalesce_damage_rects,
+    plan_frame_composition,
+};
 pub use domain_frame::{DomainChromeStyle, TrustDomain, chrome_for_domain};
 pub use offload::{OffloadDecision, OffloadRejectReason, evaluate_direct_scanout};
 pub use surface_graph::{

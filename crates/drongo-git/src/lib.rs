@@ -11,6 +11,7 @@ pub mod dirc;
 pub mod ed25519_ssh;
 pub mod odb;
 pub mod pack;
+pub mod patch_apply;
 pub mod sigs;
 pub mod worktree_ops;
 
@@ -40,6 +41,10 @@ pub use odb::{
     write_commit, write_loose_object, write_tree,
 };
 pub use pack::{EraPackReader, MidxV1, PackIdxV2, apply_git_delta, build_pack_and_idx_v2};
+pub use patch_apply::{
+    MergeConflictBlock, MergeOutcomeLines, ParsedPatchHunk, PatchHunkLine, apply_selected_hunks,
+    merge3_lines, parse_patch_hunks,
+};
 pub use sigs::{
     DRONGO_PQ_SIG_DOMAIN, GitCliSandbox, ParsedSshSig, SignatureKind, classify_signature,
     encode_sshsig_pem, has_local_gpg_override, match_ssh_allowed_signer, parse_sshsig_pem,

@@ -581,7 +581,7 @@ fn decode_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn decode_hash_hex(raw: &str, field: &str) -> Result<[u8; 32], PmError> {
+pub(crate) fn decode_hash_hex(raw: &str, field: &str) -> Result<[u8; 32], PmError> {
     let bytes = raw.as_bytes();
     if bytes.len() != 64 {
         return Err(PmError::InvalidJson(format!(

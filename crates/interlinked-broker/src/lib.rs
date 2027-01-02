@@ -11,6 +11,7 @@ pub mod quota;
 pub mod spill_ledger;
 pub mod sse;
 pub mod stream_executor;
+pub mod telemetry_ledger;
 pub mod transport;
 pub mod vault;
 
@@ -54,6 +55,9 @@ pub use sse::{
 pub use stream_executor::{
     OrderedToolResult, SharedToolRunner, StreamToolClass, StreamingToolExecutor, ToolExecOutput,
     classify_stream_tool,
+};
+pub use telemetry_ledger::{
+    BrokerTelemetryLedger, BrokerTelemetrySummary, MAX_TELEMETRY_SAMPLES, TurnTelemetrySample,
 };
 pub use transport::{
     HttpsRequest, HttpsResponseHead, HttpsStreamTransport, MockHttpsExchange, MockHttpsTransport,
