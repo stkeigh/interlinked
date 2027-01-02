@@ -9,19 +9,21 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use drongo_mesh::{
-    FragReplayWindow, FragmentCookies, MeshUdpSocket, Reassembler, ReassemblyTier,
-    derive_xqf3_directional_keys, parse_fragment, verify_authenticated_fragment,
+    FragReplayWindow, FragmentCookies, MeshUdpSocket, PqSessionTransport, Reassembler,
+    ReassemblyTier, derive_xqf3_directional_keys, parse_fragment, verify_authenticated_fragment,
 };
 use interlinked_core::json::JsonValue;
 use interlinked_crypto::{AgilePeerKeypair, blake3_hash};
+use interlinked_dispatch::{SseEventKind, SseEventRing};
 use interlinked_mesh_auth::{
     AntiAmplificationGuard, EstablishedSession, HandshakePacketV4, InitiatorHandshake,
     ResponderHelloStep, RetryCookie, Session, responder_process_client_hello,
 };
 use interlinked_model::FocusEpoch;
 use interlinked_surface_proto::{
-    CollabChatMessage, CollabEvent, CollabFrame, CollabSessionState, FileAck, FileOffer,
-    HostKillSwitch, SurfaceProtoError, build_file_chunks, open_collab_frame, seal_collab_frame,
+    CollabChatMessage, CollabEvent, CollabFrame, CollabHostController, CollabSenderController,
+    CollabSessionState, FileAck, FileOffer, HostKillSwitch, SurfaceProtoError, build_file_chunks,
+    open_collab_frame, seal_collab_frame,
 };
 
 use super::collab_live::{
@@ -65,6 +67,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CollabSubcmd {
     LoopbackDemo,
+    SseBridgeDemo,
     Host {
         bind: String,
         out_dir: String,
@@ -109,6 +112,7 @@ pub(crate) fn cmd_collab(args: &[String]) -> i32 {
 
     match parsed.subcmd {
         CollabSubcmd::LoopbackDemo => execute_loopback_demo_cmd(parsed.as_json),
+        CollabSubcmd::SseBridgeDemo => execute_sse_bridge_demo_cmd(parsed.as_json),
         CollabSubcmd::Host {
             bind,
             out_dir,
@@ -240,16 +244,37 @@ fn execute_collab_send_cmd(
 
 fn parse_collab_args(args: &[String]) -> Result<CollabCliArgs, String> {
     let Some((subcmd, rest)) = args.split_first() else {
-        return Err("collab requires subcommand: loopback-demo | host | send".to_string());
+        return Err(
+            "collab requires subcommand: loopback-demo | sse-bridge-demo | host | send".to_string(),
+        );
     };
     match subcmd.as_str() {
         "loopback-demo" => parse_loopback_demo_flags(rest),
+        "sse-bridge-demo" => parse_sse_bridge_demo_flags(rest),
         "host" => parse_collab_host_flags(rest),
         "send" => parse_collab_send_flags(rest),
         other => Err(format!(
-            "unknown collab subcommand '{other}' (expected loopback-demo | host | send)"
+            "unknown collab subcommand '{other}' (expected loopback-demo | sse-bridge-demo | host | send)"
         )),
     }
+}
+
+fn parse_sse_bridge_demo_flags(rest: &[String]) -> Result<CollabCliArgs, String> {
+    let mut as_json = false;
+    for flag in rest {
+        match flag.as_str() {
+            "--json" => as_json = true,
+            other => {
+                return Err(format!(
+                    "unknown option '{other}' for collab sse-bridge-demo"
+                ));
+            }
+        }
+    }
+    Ok(CollabCliArgs {
+        subcmd: CollabSubcmd::SseBridgeDemo,
+        as_json,
+    })
 }
 
 fn parse_loopback_demo_flags(rest: &[String]) -> Result<CollabCliArgs, String> {
@@ -990,6 +1015,303 @@ pub(crate) fn collab_report_to_json(report: &CollabLoopbackReport) -> JsonValue 
     ])
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SseBridgeDemoReport {
+    ok: bool,
+    chat_events: usize,
+    file_events: usize,
+    replay_events: usize,
+    verified_root: bool,
+    file_bytes: usize,
+    blake3_hex: String,
+    datagrams_sent: usize,
+    post_revoke_rejected: bool,
+}
+
+fn execute_sse_bridge_demo_cmd(as_json: bool) -> i32 {
+    match run_collab_sse_bridge_demo() {
+        Ok(report) => {
+            if as_json {
+                println!(
+                    "{}",
+                    sse_bridge_report_to_json(&report)
+                        .to_pretty_string()
+                        .trim_end()
+                );
+            } else {
+                println!(
+                    "collab sse-bridge-demo: ok={} | chat_events={} | file_events={} | replay_events={} | verified_root={} | file_bytes={} | post_revoke_rejected={} | datagrams={} | blake3={}",
+                    report.ok,
+                    report.chat_events,
+                    report.file_events,
+                    report.replay_events,
+                    report.verified_root,
+                    report.file_bytes,
+                    report.post_revoke_rejected,
+                    report.datagrams_sent,
+                    report.blake3_hex
+                );
+            }
+            if report.ok { 0 } else { 1 }
+        }
+        Err(msg) => fail_err(&msg),
+    }
+}
+
+fn sse_bridge_report_to_json(report: &SseBridgeDemoReport) -> JsonValue {
+    j_obj([
+        ("ok", JsonValue::Bool(report.ok)),
+        ("mode", JsonValue::Str("sse-bridge-demo".to_string())),
+        ("chatEvents", j_usize(report.chat_events)),
+        ("fileEvents", j_usize(report.file_events)),
+        ("replayEvents", j_usize(report.replay_events)),
+        ("verifiedRoot", JsonValue::Bool(report.verified_root)),
+        ("fileBytes", j_usize(report.file_bytes)),
+        ("blake3", JsonValue::Str(report.blake3_hex.clone())),
+        ("datagramsSent", j_usize(report.datagrams_sent)),
+        (
+            "postRevokeRejected",
+            JsonValue::Bool(report.post_revoke_rejected),
+        ),
+    ])
+}
+
+fn open_pq_loopback_pair() -> Result<(PqSessionTransport, PqSessionTransport, [u8; 32]), String> {
+    let io_timeout = std::time::Duration::from_secs(5);
+    let host_sock = MeshUdpSocket::bind_loopback().map_err(|e| e.to_string())?;
+    let host_addr = host_sock.local_addr().map_err(|e| e.to_string())?;
+    let sender_sock = MeshUdpSocket::bind_loopback().map_err(|e| e.to_string())?;
+    let host_keys = AgilePeerKeypair::from_seed(&[0x44; 32]);
+    let sender_keys = AgilePeerKeypair::from_seed(&[0x55; 32]);
+    let sender_id = sender_keys.identity().key_id;
+
+    let host_thread = std::thread::spawn(move || -> Result<PqSessionTransport, String> {
+        PqSessionTransport::handshake_responder_xqf2(
+            host_sock,
+            &host_keys,
+            &COOKIE_KEY,
+            FRAG_COOKIES,
+            io_timeout,
+        )
+        .map_err(|e| e.to_string())
+    });
+    let sender_tx = PqSessionTransport::handshake_initiator_xqf2(
+        sender_sock,
+        host_addr,
+        &sender_keys,
+        FRAG_COOKIES,
+        io_timeout,
+    )
+    .map_err(|e| e.to_string())?;
+    let host_tx = host_thread
+        .join()
+        .map_err(|_| "collab SSE bridge responder thread panicked".to_string())??;
+    Ok((host_tx, sender_tx, sender_id))
+}
+
+fn exchange_sse_bridge_frame(
+    host_tx: &mut PqSessionTransport,
+    sender_tx: &mut PqSessionTransport,
+    host_ctrl: &mut CollabHostController,
+    sender_ctrl: &mut CollabSenderController,
+    frame: &CollabFrame,
+) -> Result<(CollabEvent, bool), String> {
+    let io_timeout = std::time::Duration::from_secs(5);
+    let wire = frame.encode().map_err(|e| e.to_string())?;
+    let _ = sender_tx
+        .send_authenticated_payload(&wire)
+        .map_err(|e| e.to_string())?;
+    let rx_bytes = host_tx
+        .recv_authenticated_payload(io_timeout)
+        .map_err(|e| e.to_string())?;
+    let opened = CollabFrame::decode(&rx_bytes).map_err(|e| e.to_string())?;
+    let (event, reply) = host_ctrl
+        .handle_remote_frame(opened)
+        .map_err(|e| e.to_string())?;
+    let mut verified_root = false;
+    if let Some(CollabFrame::FileAck(ack)) = reply {
+        let ack_wire = CollabFrame::FileAck(ack)
+            .encode()
+            .map_err(|e| e.to_string())?;
+        let _ = host_tx
+            .send_authenticated_payload(&ack_wire)
+            .map_err(|e| e.to_string())?;
+        let ack_rx = sender_tx
+            .recv_authenticated_payload(io_timeout)
+            .map_err(|e| e.to_string())?;
+        if let CollabFrame::FileAck(parsed_ack) =
+            CollabFrame::decode(&ack_rx).map_err(|e| e.to_string())?
+            && sender_ctrl.record_ack(&parsed_ack)
+        {
+            verified_root = true;
+        }
+    }
+    Ok((event, verified_root))
+}
+
+fn run_collab_sse_bridge_demo() -> Result<SseBridgeDemoReport, String> {
+    let (mut host_tx, mut sender_tx, sender_id) = open_pq_loopback_pair()?;
+    let payload: Vec<u8> = (0..DEMO_PAYLOAD_BYTES)
+        .map(|i| ((i * 31 + 17) & 0xff) as u8)
+        .collect();
+    let expected_hex = hex_encode(&blake3_hash(&payload));
+
+    let mut host_ctrl = CollabHostController::new([0x77; 32], FocusEpoch::new(1));
+    let mut sender_ctrl = CollabSenderController::new(sender_id);
+    let transfer_id = host_ctrl.alloc_transfer_id();
+    let cap = host_ctrl
+        .mint_file_transfer_cap(payload.len() as u64)
+        .map_err(|e| e.to_string())?;
+
+    let mut frames = Vec::new();
+    frames.push(
+        sender_ctrl
+            .build_chat(1_710_000_000_001, "general", "wave-v sse bridge online")
+            .map_err(|e| e.to_string())?,
+    );
+    let file_frames = sender_ctrl
+        .build_file_transfer_frames(transfer_id, DEMO_FILENAME, &payload, DEMO_CHUNK_SIZE, cap)
+        .map_err(|e| e.to_string())?;
+    let total_chunks = u32::try_from(file_frames.len().saturating_sub(1)).unwrap_or(0);
+    frames.extend(file_frames);
+
+    let mut ring = SseEventRing::new();
+    let mut chat_events = 0usize;
+    let mut file_events = 0usize;
+    let mut verified_root = false;
+
+    for frame in &frames {
+        let (event, ack_verified) = exchange_sse_bridge_frame(
+            &mut host_tx,
+            &mut sender_tx,
+            &mut host_ctrl,
+            &mut sender_ctrl,
+            frame,
+        )?;
+        if ack_verified {
+            verified_root = true;
+        }
+        record_sse_bridge_event(
+            &mut ring,
+            &event,
+            total_chunks,
+            &expected_hex,
+            &mut chat_events,
+            &mut file_events,
+        )?;
+    }
+
+    let _ = host_ctrl.trigger_esc_kill_switch();
+    let post_chat = sender_ctrl
+        .build_chat(1_710_000_000_999, "general", "blocked after esc")
+        .map_err(|e| e.to_string())?;
+    let (post_event, _) = host_ctrl
+        .handle_remote_frame(post_chat)
+        .map_err(|e| e.to_string())?;
+    let post_revoke_rejected = matches!(post_event, CollabEvent::RejectedByKillSwitch);
+
+    let replayed = ring.events_since(Some(1));
+    let has_collab_file_replay = replayed
+        .iter()
+        .any(|ev| ev.kind == SseEventKind::CollabFileTransfer);
+    let ok = chat_events >= 1
+        && file_events >= 2
+        && verified_root
+        && post_revoke_rejected
+        && has_collab_file_replay;
+
+    Ok(SseBridgeDemoReport {
+        ok,
+        chat_events,
+        file_events,
+        replay_events: replayed.len(),
+        verified_root,
+        file_bytes: payload.len(),
+        blake3_hex: expected_hex,
+        datagrams_sent: sender_tx
+            .datagrams_sent()
+            .saturating_add(host_tx.datagrams_sent()),
+        post_revoke_rejected,
+    })
+}
+
+fn record_sse_bridge_event(
+    ring: &mut SseEventRing,
+    event: &CollabEvent,
+    total_chunks: u32,
+    expected_hex: &str,
+    chat_events: &mut usize,
+    file_events: &mut usize,
+) -> Result<(), String> {
+    match event {
+        CollabEvent::ChatRecorded { seq, channel } => {
+            let _ = ring
+                .push_chat(channel, &format!("chat#{seq}"), false)
+                .map_err(|e| e.to_string())?;
+            *chat_events = chat_events.saturating_add(1);
+        }
+        CollabEvent::FileAccepted {
+            transfer_id,
+            filename,
+        } => {
+            let _ = ring
+                .push_collab_file_event(
+                    *transfer_id,
+                    "offered",
+                    filename,
+                    DEMO_PAYLOAD_BYTES,
+                    0,
+                    total_chunks,
+                    expected_hex,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+            *file_events = file_events.saturating_add(1);
+        }
+        CollabEvent::FileChunkAccepted {
+            transfer_id,
+            next_chunk_index,
+        } => {
+            let _ = ring
+                .push_collab_file_event(
+                    *transfer_id,
+                    "chunk",
+                    DEMO_FILENAME,
+                    DEMO_PAYLOAD_BYTES,
+                    *next_chunk_index,
+                    total_chunks,
+                    expected_hex,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+            *file_events = file_events.saturating_add(1);
+        }
+        CollabEvent::FileCompleted {
+            transfer_id,
+            filename,
+            total_bytes,
+            root_blake3,
+        } => {
+            let digest_hex = hex_encode(root_blake3);
+            let _ = ring
+                .push_collab_file_event(
+                    *transfer_id,
+                    "completed",
+                    filename,
+                    *total_bytes,
+                    total_chunks,
+                    total_chunks,
+                    &digest_hex,
+                    true,
+                )
+                .map_err(|e| e.to_string())?;
+            *file_events = file_events.saturating_add(1);
+        }
+        CollabEvent::FileAckReceived(_) | CollabEvent::RejectedByKillSwitch => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,6 +1366,28 @@ mod tests {
         assert_eq!(cmd_collab(&[]), 2);
         assert_eq!(cmd_collab(&s(&["unknown"])), 2);
         assert_eq!(cmd_collab(&s(&["loopback-demo", "--bogus"])), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn collab_sse_bridge_demo_streams_verified_file_events_and_enforces_kill_switch()
+    -> Result<(), String> {
+        let report = run_collab_sse_bridge_demo()?;
+        assert!(report.ok);
+        assert_eq!(report.chat_events, 1);
+        assert!(report.file_events >= 3);
+        assert!(report.replay_events >= 3);
+        assert!(report.verified_root);
+        assert!(report.post_revoke_rejected);
+        assert_eq!(report.blake3_hex.len(), 64);
+
+        let json = sse_bridge_report_to_json(&report);
+        assert_eq!(json.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            json.get("mode").and_then(JsonValue::as_str),
+            Some("sse-bridge-demo")
+        );
+        assert_eq!(cmd_collab(&s(&["sse-bridge-demo", "--json"])), 0);
         Ok(())
     }
 
