@@ -11,6 +11,7 @@
 //! - [`raster_export`]: Software RGBA8 rasterizer, Netpbm PPM (`P6`), and pure-Rust PNG encoder/verifier.
 //! - [`png_decode`]: Strict fail-closed RGBA8 PNG decoder (stored-block RFC 1950/1951 + 5 scanline filters).
 //! - [`palette_gen`]: Perceptual OKLCH color harmony generator and WCAG 2.1 contrast calculator.
+//! - [`transform_2d`]: 2D affine transforms, exact quadratic Bézier bounds, and transformed SVG groups.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +23,7 @@ pub mod pdf_multipage;
 pub mod png_decode;
 pub mod raster_export;
 pub mod svg_emit;
+pub mod transform_2d;
 
 use std::fmt;
 
@@ -52,6 +54,9 @@ pub use raster_export::{
 pub use svg_emit::{
     MAX_SVG_PATH_COMMANDS, SvgPathCommand, emit_svg_document_from_quads, flatten_svg_path_to_quads,
     parse_svg_path_bounded,
+};
+pub use transform_2d::{
+    Affine2D, Bounds2D, compute_quads_bounds, emit_transformed_svg_group, transform_quads,
 };
 
 /// Returns the canonical crate identifier.

@@ -46,6 +46,8 @@ pub enum DspError {
     NonFiniteAudioValue(&'static str),
     /// Pan parameter was outside the valid range `[-1.0, 1.0]`.
     InvalidPan(f32),
+    /// A DSP parameter was outside its valid domain.
+    InvalidParameter(&'static str),
 }
 
 impl fmt::Display for DspError {
@@ -87,6 +89,9 @@ impl fmt::Display for DspError {
             }
             Self::InvalidPan(pan) => {
                 write!(f, "invalid pan value {pan}: expected range [-1.0, 1.0]")
+            }
+            Self::InvalidParameter(reason) => {
+                write!(f, "invalid DSP parameter: {reason}")
             }
         }
     }
@@ -358,12 +363,7 @@ impl Biquad {
         gain_db: f32,
     ) -> Result<Self, DspError> {
         let (cos_w0, alpha) = rbj_trig(sample_rate_hz, cutoff_hz, q)?;
-        let gain_clamped = if gain_db.is_finite() {
-            f64::from(gain_db).clamp(-60.0, 60.0)
-        } else {
-            0.0
-        };
-        let amp = 10.0_f64.powf(gain_clamped / 40.0);
+        let amp = db_to_shelf_amp(gain_db);
         Ok(Self::from_raw(
             1.0 + alpha * amp,
             -2.0 * cos_w0,
@@ -371,6 +371,46 @@ impl Biquad {
             1.0 + alpha / amp,
             -2.0 * cos_w0,
             1.0 - alpha / amp,
+        ))
+    }
+
+    /// Creates an RBJ low-shelf EQ biquad filter with boost/cut `gain_db`.
+    pub fn low_shelf(
+        sample_rate_hz: f32,
+        cutoff_hz: f32,
+        q: f32,
+        gain_db: f32,
+    ) -> Result<Self, DspError> {
+        let (a, ap1, am1_cos, ap1_cos, two_sqrt_a_alpha) =
+            rbj_shelf_terms(sample_rate_hz, cutoff_hz, q, gain_db)?;
+        let am1 = a - 1.0;
+        Ok(Self::from_raw(
+            a * (ap1 - am1_cos + two_sqrt_a_alpha),
+            2.0 * a * (am1 - ap1_cos),
+            a * (ap1 - am1_cos - two_sqrt_a_alpha),
+            ap1 + am1_cos + two_sqrt_a_alpha,
+            -2.0 * (am1 + ap1_cos),
+            ap1 + am1_cos - two_sqrt_a_alpha,
+        ))
+    }
+
+    /// Creates an RBJ high-shelf EQ biquad filter with boost/cut `gain_db`.
+    pub fn high_shelf(
+        sample_rate_hz: f32,
+        cutoff_hz: f32,
+        q: f32,
+        gain_db: f32,
+    ) -> Result<Self, DspError> {
+        let (a, ap1, am1_cos, ap1_cos, two_sqrt_a_alpha) =
+            rbj_shelf_terms(sample_rate_hz, cutoff_hz, q, gain_db)?;
+        let am1 = a - 1.0;
+        Ok(Self::from_raw(
+            a * (ap1 + am1_cos + two_sqrt_a_alpha),
+            -2.0 * a * (am1 + ap1_cos),
+            a * (ap1 + am1_cos - two_sqrt_a_alpha),
+            ap1 - am1_cos + two_sqrt_a_alpha,
+            2.0 * (am1 - ap1_cos),
+            ap1 - am1_cos - two_sqrt_a_alpha,
         ))
     }
 
@@ -388,6 +428,30 @@ impl Biquad {
         self.z2 = self.b2 * x - self.a2 * y;
         y
     }
+}
+
+fn db_to_shelf_amp(gain_db: f32) -> f64 {
+    let gain_clamped = if gain_db.is_finite() {
+        f64::from(gain_db).clamp(-60.0, 60.0)
+    } else {
+        0.0
+    };
+    10.0_f64.powf(gain_clamped / 40.0)
+}
+
+fn rbj_shelf_terms(
+    sample_rate_hz: f32,
+    cutoff_hz: f32,
+    q: f32,
+    gain_db: f32,
+) -> Result<(f64, f64, f64, f64, f64), DspError> {
+    let (cos_w0, alpha) = rbj_trig(sample_rate_hz, cutoff_hz, q)?;
+    let a = db_to_shelf_amp(gain_db);
+    let ap1 = a + 1.0;
+    let am1_cos = (a - 1.0) * cos_w0;
+    let ap1_cos = ap1 * cos_w0;
+    let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+    Ok((a, ap1, am1_cos, ap1_cos, two_sqrt_a_alpha))
 }
 
 fn rbj_trig(sample_rate_hz: f32, cutoff_hz: f32, q: f32) -> Result<(f64, f64), DspError> {
