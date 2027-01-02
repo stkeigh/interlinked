@@ -4,11 +4,16 @@
 #![forbid(unsafe_code)]
 
 pub mod collab;
+pub mod delegation;
 pub mod grant;
 
 use std::fmt;
 
 pub use collab::{CollabDag, CollabKind, CollabNode, HlcTimestamp};
+pub use delegation::{
+    DelegatedLease, DelegationError, MAX_DELEGATION_DEPTH, sign_delegated_lease,
+    verify_delegation_chain,
+};
 pub use grant::{
     AgentGrant, AgentGrantSpec, DeviceDelegation, IdentityNode, MAX_AGENT_GRANT_TTL_MS,
     PatchAttestation, verify_patch_attestation, verify_patch_attestation_with_caps,

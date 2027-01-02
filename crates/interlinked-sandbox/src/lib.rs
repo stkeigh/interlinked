@@ -21,6 +21,7 @@ pub mod memlock;
 pub mod net_isolation;
 pub mod os_https;
 pub mod os_vault;
+pub mod posture_audit;
 pub mod pty;
 #[cfg(unix)]
 mod unix;
@@ -31,6 +32,9 @@ pub use macos::generate_seatbelt_profile_with_network;
 pub use mem_lock::LockedSecretBuffer;
 pub use memlock::{PageLockedSecretVec, lock_memory_pages, unlock_memory_pages, zeroize_slice};
 pub use net_isolation::{AppContainerSupport, NetworkMode};
+pub use posture_audit::{
+    EscapeVectorCheck, SandboxPostureReport, audit_sandbox_posture, sandbox_posture_to_json,
+};
 #[cfg(windows)]
 pub use windows::{AppContainerZeroNetProfile, SecurityCapabilities};
 

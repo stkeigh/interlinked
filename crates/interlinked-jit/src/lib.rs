@@ -8,12 +8,16 @@
 
 mod cards;
 mod matcher;
+pub mod ranker;
 pub mod semantic_scanner;
 pub mod stale_epoch_and_domain_cards;
 
 use cards::ALL_CARDS;
 pub use cards::JitCard;
 pub use matcher::{JitInput, match_cards};
+pub use ranker::{
+    CardRankQuery, CardSelectionPlan, RankableCard, RankedCardHit, rank_and_select_cards,
+};
 pub use semantic_scanner::{
     DEFAULT_COOLDOWN_TURNS, MAX_REFLEXIVE_CARDS, SEMANTIC_HAZARD_CARDS, SemanticHazardCard,
     WatermarkState, scan_semantic_hazards, select_reflexive_cards, strip_comments_preserve_code,
