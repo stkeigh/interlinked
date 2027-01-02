@@ -7,12 +7,14 @@
 //! - [`bezier_path`]: Bounded cubic-to-quadratic de Casteljau subdivision (`mia-ui` Slug
 //!   bridge), polygon winding numbers, and miter-limited polyline offsetting.
 //! - [`svg_emit`]: Bounded SVG path parser, Slug quadratic flattener, and XML-safe SVG emitter.
+//! - [`raster_export`]: Software RGBA8 rasterizer, Netpbm PPM (`P6`), and pure-Rust PNG encoder/verifier.
 
 #![forbid(unsafe_code)]
 
 pub mod bezier_path;
 pub mod color_cms;
 pub mod pdf_cos;
+pub mod raster_export;
 pub mod svg_emit;
 
 use std::fmt;
@@ -29,6 +31,10 @@ pub use pdf_cos::{
     CosDoc, CosObj, PdfGlyphSpan, RedactionBox, append_incremental_update,
     redact_and_verify_fail_closed, verify_no_redaction_residue,
 };
+pub use raster_export::{
+    MAX_RASTER_DIM, PNG_SIGNATURE, PngHeaderSummary, RgbaImage, adler32_rfc1950, crc32_ieee,
+    encode_png_rgba8, encode_ppm_p6, verify_png_chunks,
+};
 pub use svg_emit::{
     MAX_SVG_PATH_COMMANDS, SvgPathCommand, emit_svg_document_from_quads, flatten_svg_path_to_quads,
     parse_svg_path_bounded,
@@ -43,12 +49,31 @@ pub const fn crate_id() -> &'static str {
 /// Error type across color profile parsing, fail-closed PDF redaction, and SVG path parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreativeError {
-    IccTooShort { actual: usize, min: usize },
-    IccInvalidSignature { found: [u8; 4] },
-    IccUnsupportedVersion { major: u8, minor: u8 },
-    InvalidRedactionBox { page: u32 },
-    RedactionResidueDetected { page: u32, span_index: usize },
+    IccTooShort {
+        actual: usize,
+        min: usize,
+    },
+    IccInvalidSignature {
+        found: [u8; 4],
+    },
+    IccUnsupportedVersion {
+        major: u8,
+        minor: u8,
+    },
+    InvalidRedactionBox {
+        page: u32,
+    },
+    RedactionResidueDetected {
+        page: u32,
+        span_index: usize,
+    },
     InvalidSvgPath(String),
+    InvalidRasterDimensions {
+        width: u32,
+        height: u32,
+        max_dim: u32,
+    },
+    InvalidPng(String),
 }
 
 impl fmt::Display for CreativeError {
@@ -83,6 +108,19 @@ impl fmt::Display for CreativeError {
             }
             Self::InvalidSvgPath(reason) => {
                 write!(f, "Invalid SVG path: {reason}")
+            }
+            Self::InvalidRasterDimensions {
+                width,
+                height,
+                max_dim,
+            } => {
+                write!(
+                    f,
+                    "Invalid raster dimensions {width}x{height}: must be in 1..={max_dim}"
+                )
+            }
+            Self::InvalidPng(reason) => {
+                write!(f, "Invalid PNG data: {reason}")
             }
         }
     }

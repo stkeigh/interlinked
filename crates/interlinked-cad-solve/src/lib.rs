@@ -4,16 +4,22 @@
 //!   Householder QR degrees-of-freedom analysis and zero-mutation conflict probing.
 //! - [`tile_surface`]: Sparse copy-on-write raster tile surface backed by `drongo_cas::ObjectId`
 //!   (`BLAKE3`) with native `F16` support and uniform solid-tile interning.
+//! - [`dxf_export`]: Bounded, injection-safe ASCII DXF R12 (`AC1009`) exporter.
 
 #![forbid(unsafe_code)]
 
 pub mod constraints;
+pub mod dxf_export;
 mod linalg;
 pub mod tile_surface;
 
 pub use constraints::{
     Constraint, ConstraintId, ConstraintKind, PointId, SketchPoint, SolveConfig, SolveReport,
     jacobian_rank_qr, solve_sketch, solve_sketch_weighted,
+};
+pub use dxf_export::{
+    DxfEntity, DxfError, MAX_DXF_ENTITIES, emit_dxf_r12_document,
+    sketch_points_to_closed_dxf_lines, validate_dxf_layer,
 };
 pub use tile_surface::{
     CasTileSurface, SampleType, TileBlobStore, TileCoord, TileError, TileInterner, TileSize,
