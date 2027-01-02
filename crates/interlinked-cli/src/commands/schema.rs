@@ -385,12 +385,14 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "learn",
-        description: "Build or incrementally persist RepoKnowledgeGraph (.agents/repo_knowledge.json or off-root store) with BLAKE3 drift quarantine, git-log/note distillation, hybrid retrieval, and condensed SKILL.md export.",
+        description: "Build or incrementally persist RepoKnowledgeGraph (.agents/repo_knowledge.json or off-root store) with BLAKE3 drift quarantine, token-budgeted --digest summary, git-log/note distillation, hybrid retrieval, and condensed SKILL.md export.",
         flags: &[
             "--target",
             "--query",
             "--max-tokens",
+            "--max-skills",
             "--min-occurrences",
+            "--digest",
             "--distill-skills",
             "--out",
             "--max-skill-tokens",
@@ -459,7 +461,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "web-mirror",
-        description: "Serve loopback-only live HTTP/1.1 + SSE mirror of Mia workstation backed by RemotePeer DispatchRouter with DNS-rebinding guards and PM auto-save.",
+        description: "Serve loopback-only live HTTP/1.1 + Last-Event-ID SSE mirror and /chat of Mia workstation backed by RemotePeer DispatchRouter with DNS-rebinding guards and PM auto-save.",
         flags: &[
             "--target",
             "--off-root",
@@ -484,7 +486,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "creative",
-        description: "Run deterministic SVG Bézier flattening (svg-demo) or clean-room IDML package manifest emission (indd-demo).",
+        description: "Run deterministic SVG Bézier flattening (svg-demo), clean-room IDML package manifest emission (indd-demo), RGBA8 PNG/PPM software rasterization (raster-demo), or 2D parametric CAD sketch solving + ASCII DXF R12 export (cad-dxf-demo).",
         flags: &["--json"],
     },
     CommandSpec {

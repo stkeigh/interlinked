@@ -251,12 +251,17 @@ impl UnifiedForgeRuntime {
             .step_frame_with_failover(events, simulated_gpu_fault);
         let tier_label = format_render_tier(receipt.backend_tier);
 
+        let mut state_updated = false;
         if let Ok(mut guard) = self.web_bridge.shared_state().lock() {
             guard.0.last_frame_hash = receipt.frame_hash;
             guard.0.backend_tier = tier_label;
             if receipt.share_kill_switch_revoked {
                 guard.0.share_active = false;
             }
+            state_updated = true;
+        }
+        if state_updated {
+            let _ = self.web_bridge.publish_current_view();
         }
 
         if receipt.share_kill_switch_revoked
@@ -507,6 +512,14 @@ mod tests {
         Ok(failover.frame_hash)
     }
 
+    fn assert_sse_view_frame(head: &str, body: &str, expected_hash_hex: &str) {
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        assert!(head.contains("text/event-stream"));
+        assert!(body.starts_with("id: "));
+        assert!(body.contains("\nevent: view\ndata: "));
+        assert!(body.contains(expected_hash_hex));
+    }
+
     fn verify_dual_place_web_bridge(
         runtime: &mut UnifiedForgeRuntime,
         expected_hash: u64,
@@ -540,10 +553,7 @@ mod tests {
             addr,
             &format!("GET /events HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n"),
         )?;
-        assert!(h_sse.starts_with("HTTP/1.1 200 OK"));
-        assert!(h_sse.contains("text/event-stream"));
-        assert!(sse_body.starts_with("event: view\ndata: "));
-        assert!(sse_body.contains(&expected_hash_hex));
+        assert_sse_view_frame(&h_sse, &sse_body, &expected_hash_hex);
 
         let post_body = "{\"title\":\"web-pqc-idea\"}";
         let (h_post, post_resp) = send_http(

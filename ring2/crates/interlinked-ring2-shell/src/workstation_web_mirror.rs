@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use interlinked_core::json::JsonValue;
 use interlinked_dispatch::{
-    AgentGrantFlags, InputOrigin, Principal, RouteOutcome, RouteStatus, ViewNode,
+    AgentGrantFlags, InputOrigin, Principal, RouteOutcome, RouteStatus, SseChatMessage, ViewNode,
     render_view_document_html,
 };
 use interlinked_platform_adapters::{AdapterError, DualPlaceWebBridge, WebBridgeConfig};
@@ -118,6 +118,20 @@ impl LiveWorkstationWebMirror {
             page_title,
             DEFAULT_EVENTS_PATH,
         ))
+    }
+
+    /// Posts a local desktop chat message (`is_local = true`) into the live SSE event ring.
+    pub fn post_local_chat(
+        &self,
+        sender: &str,
+        text: &str,
+    ) -> Result<SseChatMessage, AdapterError> {
+        self.bridge.post_local_chat(sender, text)
+    }
+
+    /// Returns up to `limit` most recent chat messages in chronological order.
+    pub fn recent_chat(&self, limit: usize) -> Result<Vec<SseChatMessage>, AdapterError> {
+        self.bridge.recent_chat(limit)
     }
 
     /// Stops the live loopback web bridge worker thread cleanly.
@@ -231,7 +245,7 @@ mod tests {
         let (h_sse, body_sse) = http_get(addr, "/events")?;
         assert!(h_sse.starts_with("HTTP/1.1 200 OK"));
         assert!(h_sse.contains("text/event-stream"));
-        assert!(body_sse.starts_with("event: view\ndata: "));
+        assert!(body_sse.starts_with("id: 1\nevent: view\ndata: "));
         assert!(body_sse.contains("1: Code"));
         assert!(!mirror.is_pm_dirty());
 
@@ -330,6 +344,148 @@ mod tests {
         assert_initial_endpoints_match_desktop(&mirror, addr)?;
         assert_web_mutations_sync_desktop_and_web(&mirror, addr)?;
         assert_kill_switch_blocks_web_while_local_survives(&mirror, addr)?;
+
+        mirror.stop();
+        Ok(())
+    }
+
+    fn http_get_with_last_event_id(
+        addr: SocketAddr,
+        last_event_id: u64,
+    ) -> Result<(String, String), AdapterError> {
+        let host = format!("127.0.0.1:{}", addr.port());
+        send_http(
+            addr,
+            &format!(
+                "GET /events HTTP/1.1\r\nHost: {host}\r\nLast-Event-ID: {last_event_id}\r\n\r\n"
+            ),
+        )
+    }
+
+    fn extract_sse_ids(body: &str) -> Vec<u64> {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("id: "))
+            .filter_map(|raw| raw.trim().parse::<u64>().ok())
+            .collect()
+    }
+
+    fn assert_local_and_remote_chat_recorded(
+        mirror: &LiveWorkstationWebMirror,
+        addr: SocketAddr,
+    ) -> TestResult {
+        let local_msg = mirror.post_local_chat("desktop", "ready")?;
+        assert_eq!(local_msg.sender, "desktop");
+        assert_eq!(local_msg.text, "ready");
+        assert!(local_msg.is_local);
+
+        let (h_chat, body_chat) = http_post(addr, "/chat", r#"{"sender":"browser","text":"hi"}"#)?;
+        assert!(h_chat.starts_with("HTTP/1.1 200 OK"));
+        let parsed_chat = parse_json(&body_chat)
+            .map_err(|err| AdapterError::WebBridge(format!("invalid /chat json: {err}")))?;
+        assert_eq!(
+            parsed_chat.get("ok").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            parsed_chat.get("sender").and_then(JsonValue::as_str),
+            Some("browser")
+        );
+        assert_eq!(
+            parsed_chat.get("text").and_then(JsonValue::as_str),
+            Some("hi")
+        );
+        assert_eq!(
+            parsed_chat.get("is_local").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        let recent = mirror.recent_chat(10)?;
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].sender, "desktop");
+        assert_eq!(recent[0].text, "ready");
+        assert!(recent[0].is_local);
+        assert_eq!(recent[1].sender, "browser");
+        assert_eq!(recent[1].text, "hi");
+        assert!(!recent[1].is_local);
+        Ok(())
+    }
+
+    fn assert_last_event_id_replay_and_origin_guard(addr: SocketAddr) -> Result<u64, AdapterError> {
+        let (h_initial, body_initial) = http_get(addr, "/events")?;
+        assert!(h_initial.starts_with("HTTP/1.1 200 OK"));
+        assert!(body_initial.contains("event: view\n"));
+        assert!(body_initial.contains("event: chat\n"));
+        let initial_ids = extract_sse_ids(&body_initial);
+        assert!(initial_ids.len() >= 3);
+        let prev_id = initial_ids.last().copied().unwrap_or(0);
+        assert!(prev_id > 0);
+
+        let (h_next_chat, _) =
+            http_post(addr, "/chat", r#"{"sender":"browser","text":"follow-up"}"#)?;
+        assert!(h_next_chat.starts_with("HTTP/1.1 200 OK"));
+
+        let (h_replay, body_replay) = http_get_with_last_event_id(addr, prev_id)?;
+        assert!(h_replay.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(extract_sse_ids(&body_replay), vec![prev_id + 1]);
+        assert!(body_replay.contains("event: chat\n"));
+        assert!(body_replay.contains("follow-up"));
+        assert!(!body_replay.contains("ready"));
+
+        let host = format!("127.0.0.1:{}", addr.port());
+        let evil_body = r#"{"sender":"attacker","text":"csrf"}"#;
+        let (h_evil, _) = send_http(
+            addr,
+            &format!(
+                "POST /chat HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{evil_body}",
+                evil_body.len()
+            ),
+        )?;
+        assert!(h_evil.starts_with("HTTP/1.1 403 Forbidden"));
+        Ok(prev_id + 1)
+    }
+
+    fn assert_kill_switch_revokes_remote_chat_and_emits_sse(
+        mirror: &LiveWorkstationWebMirror,
+        addr: SocketAddr,
+        before_kill_id: u64,
+    ) -> TestResult {
+        let epoch = mirror.trigger_esc_kill_switch();
+        assert!(epoch >= 1);
+
+        let (h_revoked_sse, body_revoked_sse) = http_get_with_last_event_id(addr, before_kill_id)?;
+        assert!(h_revoked_sse.starts_with("HTTP/1.1 200 OK"));
+        assert!(body_revoked_sse.contains("event: revoked\n"));
+        assert!(body_revoked_sse.contains(r#""revoked":true"#));
+
+        let (h_remote_after_kill, _) = http_post(
+            addr,
+            "/chat",
+            r#"{"sender":"browser","text":"blocked-after-esc"}"#,
+        )?;
+        assert!(h_remote_after_kill.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let local_after_kill = mirror.post_local_chat("desktop", "still-alive")?;
+        assert!(local_after_kill.is_local);
+        assert_eq!(local_after_kill.text, "still-alive");
+
+        let final_recent = mirror.recent_chat(10)?;
+        assert_eq!(
+            final_recent.last().map(|m| m.text.as_str()),
+            Some("still-alive")
+        );
+        assert!(!final_recent.iter().any(|m| m.text == "blocked-after-esc"));
+        Ok(())
+    }
+
+    #[test]
+    fn live_workstation_web_mirror_supports_chat_last_event_id_replay_and_revoked_sse() -> TestResult
+    {
+        let mut mirror = LiveWorkstationWebMirror::start(TEST_WIDTH, TEST_HEIGHT, REMOTE_PEER_KEY)?;
+        let addr = mirror.addr();
+
+        assert_local_and_remote_chat_recorded(&mirror, addr)?;
+        let before_kill_id = assert_last_event_id_replay_and_origin_guard(addr)?;
+        assert_kill_switch_revokes_remote_chat_and_emits_sse(&mirror, addr, before_kill_id)?;
 
         mirror.stop();
         Ok(())

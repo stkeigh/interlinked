@@ -13,8 +13,9 @@ use interlinked_core::json::{JsonValue, parse_json};
 use interlinked_core::off_root::{AgentStoreMode, resolve_agent_data_dir};
 use interlinked_core::util::{atomic_write_lf, canonicalize_confined};
 use interlinked_cortex::{
-    CondensedSkillArtifact, GitCommitInput, IncrementalSyncStats, RepoKnowledgeGraph, RetrievalHit,
-    SkillDistillationCandidate,
+    CondensedSkillArtifact, DigestTokenSavings, DistilledFact, GitCommitInput,
+    IncrementalSyncStats, RepoKnowledgeGraph, RepoLearningDigest, RetrievalHit,
+    SkillDistillationCandidate, SynthesizedRepoSkill, build_repo_learning_digest,
 };
 use interlinked_crypto::blake3_hash;
 use interlinked_mcp::map::build_repo_map;
@@ -22,6 +23,7 @@ use interlinked_mcp::map::build_repo_map;
 use super::{fail_err, fail_usage, next_flag_val, resolve_target};
 
 const DEFAULT_LEARN_MAX_TOKENS: usize = 1_200;
+const DEFAULT_LEARN_MAX_SKILLS: usize = 3;
 const DEFAULT_LEARN_MIN_OCCURRENCES: u32 = 2;
 const DEFAULT_MAX_SKILL_TOKENS: usize = 350;
 const DEFAULT_MAX_GIT_COMMITS: usize = 15;
@@ -81,7 +83,9 @@ struct LearnCliArgs {
     target: Option<String>,
     query: Option<String>,
     max_tokens: usize,
+    max_skills: usize,
     min_occurrences: u32,
+    digest: bool,
     distill_skills: bool,
     out_dir: Option<String>,
     max_skill_tokens: usize,
@@ -136,6 +140,25 @@ pub(crate) fn run_learn_with_home(args: &[String], home_override: Option<&Path>)
         return fail_err(&format!("target path '{}' does not exist", root.display()));
     }
 
+    if parsed.digest {
+        let (digest, graph_loaded) =
+            match build_learn_digest_with_home(&root, &parsed, home_override) {
+                Ok(pair) => pair,
+                Err(msg) => return fail_err(&msg),
+            };
+        if parsed.as_json {
+            println!(
+                "{}",
+                digest_report_to_json(&digest, graph_loaded)
+                    .to_pretty_string()
+                    .trim_end()
+            );
+        } else {
+            print_learn_digest_human(&digest, graph_loaded);
+        }
+        return 0;
+    }
+
     let report = match build_learn_report_with_home(&root, &parsed, home_override) {
         Ok(r) => r,
         Err(msg) => return fail_err(&msg),
@@ -156,7 +179,9 @@ fn parse_learn_args(args: &[String]) -> Result<LearnCliArgs, String> {
         target: None,
         query: None,
         max_tokens: DEFAULT_LEARN_MAX_TOKENS,
+        max_skills: DEFAULT_LEARN_MAX_SKILLS,
         min_occurrences: DEFAULT_LEARN_MIN_OCCURRENCES,
+        digest: false,
         distill_skills: false,
         out_dir: None,
         max_skill_tokens: DEFAULT_MAX_SKILL_TOKENS,
@@ -177,12 +202,19 @@ fn parse_learn_args(args: &[String]) -> Result<LearnCliArgs, String> {
                 let raw = next_flag_val(args, &mut i, "--max-tokens")?;
                 out.max_tokens = parse_positive_usize(raw, "--max-tokens")?;
             }
+            "--max-skills" => {
+                let raw = next_flag_val(args, &mut i, "--max-skills")?;
+                out.max_skills = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-skills '{raw}' (expected integer >= 0)"))?;
+            }
             "--min-occurrences" => {
                 let raw = next_flag_val(args, &mut i, "--min-occurrences")?;
                 let n = parse_positive_usize(raw, "--min-occurrences")?;
                 out.min_occurrences =
                     u32::try_from(n).map_err(|_| format!("invalid --min-occurrences '{raw}'"))?;
             }
+            "--digest" => out.digest = true,
             "--distill-skills" => out.distill_skills = true,
             "--out" => {
                 let raw = next_flag_val(args, &mut i, "--out")?.trim();
@@ -332,6 +364,143 @@ fn ingest_optional_git_and_note(
     };
 
     (git_commits_ingested, note_facts_ingested)
+}
+
+fn build_learn_digest_with_home(
+    root: &Path,
+    args: &LearnCliArgs,
+    home_override: Option<&Path>,
+) -> Result<(RepoLearningDigest, bool), String> {
+    let (_, data_dir) = resolve_agent_data_dir(root, args.off_root, home_override);
+    let store_path = data_dir.join(REPO_KNOWLEDGE_FILE);
+    let (mut graph, graph_loaded) = match load_knowledge_graph(&store_path)? {
+        Some(loaded) => (loaded, true),
+        None => {
+            let all_files = list_repo_files(root, LEARN_SKIP_DIRS);
+            let snapshots = collect_learn_file_snapshots(root, &all_files);
+            let mut graph = RepoKnowledgeGraph::new();
+            let _ = graph.incremental_sync_files(SNAPSHOT_EPOCH, &snapshots);
+            (graph, false)
+        }
+    };
+    let _ = ingest_optional_git_and_note(root, args, &mut graph);
+    let digest = build_repo_learning_digest(
+        &graph,
+        args.query.as_deref(),
+        args.max_tokens,
+        args.max_skills,
+    );
+    Ok((digest, graph_loaded))
+}
+
+fn digest_savings_to_json(savings: &DigestTokenSavings) -> JsonValue {
+    j_obj([
+        ("indexed_fact_count", j_usize(savings.indexed_fact_count)),
+        (
+            "indexed_source_files",
+            j_usize(savings.indexed_source_files),
+        ),
+        (
+            "raw_estimated_tokens",
+            j_usize(savings.raw_estimated_tokens),
+        ),
+        (
+            "digest_estimated_tokens",
+            j_usize(savings.digest_estimated_tokens),
+        ),
+        ("saved_tokens", j_usize(savings.saved_tokens)),
+        (
+            "compression_ratio_permille",
+            JsonValue::Int(i64::from(savings.compression_ratio_permille)),
+        ),
+    ])
+}
+
+fn digest_fact_to_json(fact: &DistilledFact) -> JsonValue {
+    j_obj([
+        ("fact_id", JsonValue::Str(fact.fact_id.clone())),
+        ("kind", JsonValue::Str(fact.kind.as_str().to_string())),
+        ("subject_path", JsonValue::Str(fact.subject_path.clone())),
+        ("summary", JsonValue::Str(fact.summary.clone())),
+        ("occurrences", JsonValue::Int(i64::from(fact.occurrences))),
+        ("token_estimate", j_usize(fact.token_estimate)),
+        ("created_epoch", j_u64(fact.created_epoch)),
+    ])
+}
+
+fn digest_skill_to_json(skill: &SynthesizedRepoSkill) -> JsonValue {
+    let source_paths = skill
+        .source_paths
+        .iter()
+        .cloned()
+        .map(JsonValue::Str)
+        .collect();
+    j_obj([
+        ("name", JsonValue::Str(skill.name.clone())),
+        ("description", JsonValue::Str(skill.description.clone())),
+        ("source_paths", JsonValue::Array(source_paths)),
+        ("fact_count", j_usize(skill.fact_count)),
+        ("estimated_tokens", j_usize(skill.estimated_tokens)),
+        ("markdown", JsonValue::Str(skill.markdown.clone())),
+    ])
+}
+
+fn digest_report_to_json(digest: &RepoLearningDigest, graph_loaded: bool) -> JsonValue {
+    let top_facts = digest.top_facts.iter().map(digest_fact_to_json).collect();
+    let synthesized_skills = digest
+        .synthesized_skills
+        .iter()
+        .map(digest_skill_to_json)
+        .collect();
+    j_obj([
+        ("ok", JsonValue::Bool(true)),
+        ("mode", JsonValue::Str("digest".to_string())),
+        ("graph_loaded", JsonValue::Bool(graph_loaded)),
+        ("repo_focus", JsonValue::Str(digest.repo_focus.clone())),
+        ("max_tokens", j_usize(digest.max_tokens)),
+        ("used_tokens", j_usize(digest.used_tokens)),
+        (
+            "token_savings",
+            digest_savings_to_json(&digest.token_savings),
+        ),
+        ("top_facts", JsonValue::Array(top_facts)),
+        ("synthesized_skills", JsonValue::Array(synthesized_skills)),
+    ])
+}
+
+fn print_learn_digest_human(digest: &RepoLearningDigest, graph_loaded: bool) {
+    let s = &digest.token_savings;
+    let ratio_pct = f64::from(s.compression_ratio_permille) / 10.0;
+    println!(
+        "learn digest: graph_loaded={} | tokens={}/{} | saved={} ({:.1}% of {} raw tok across {} files/{} facts) | top_facts={} | skills={}",
+        graph_loaded,
+        digest.used_tokens,
+        digest.max_tokens,
+        s.saved_tokens,
+        ratio_pct,
+        s.raw_estimated_tokens,
+        s.indexed_source_files,
+        s.indexed_fact_count,
+        digest.top_facts.len(),
+        digest.synthesized_skills.len()
+    );
+    println!("  focus: {}", digest.repo_focus);
+    for fact in &digest.top_facts {
+        println!(
+            "  [x{} {:>3} tok] ({}) {} — {}",
+            fact.occurrences,
+            fact.token_estimate,
+            fact.kind.as_str(),
+            fact.subject_path,
+            fact.summary
+        );
+    }
+    for skill in &digest.synthesized_skills {
+        println!(
+            "  skill {} ({} tok, {} facts): {}",
+            skill.name, skill.estimated_tokens, skill.fact_count, skill.description
+        );
+    }
 }
 
 fn build_learn_report_with_home(
@@ -1121,6 +1290,117 @@ crates/interlinked-cli/src/commands/learn_cmd.rs
                 Some(1)
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn learn_digest_parses_max_skills_and_rejects_invalid_values() -> Result<(), String> {
+        let default_parsed = parse_learn_args(&s(&["--digest"]))?;
+        assert!(default_parsed.digest);
+        assert_eq!(default_parsed.max_skills, DEFAULT_LEARN_MAX_SKILLS);
+
+        let zero_skills = parse_learn_args(&s(&[
+            "--digest",
+            "--max-tokens",
+            "600",
+            "--max-skills",
+            "0",
+            "--json",
+        ]))?;
+        assert_eq!(zero_skills.max_skills, 0);
+        assert!(parse_learn_args(&s(&["--max-skills", "-1"])).is_err());
+        assert!(parse_learn_args(&s(&["--max-skills", "abc"])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn learn_digest_builds_token_budgeted_summary_and_loads_persisted_graph() -> Result<(), String>
+    {
+        let dir = temp_fixture_dir("learn-digest")?;
+        let target = dir.to_string_lossy().to_string();
+
+        let parsed = parse_learn_args(&s(&[
+            "--target",
+            &target,
+            "--digest",
+            "--query",
+            "compute_budget token",
+            "--max-tokens",
+            "600",
+            "--max-skills",
+            "2",
+            "--json",
+        ]))?;
+        let (digest, loaded_before) = build_learn_digest_with_home(&dir, &parsed, None)?;
+        assert!(!loaded_before);
+        assert_eq!(digest.max_tokens, 600);
+        assert!(digest.used_tokens <= 600);
+        assert!(!digest.top_facts.is_empty());
+        assert!(digest.synthesized_skills.len() <= 2);
+
+        let json = digest_report_to_json(&digest, loaded_before);
+        assert_eq!(json.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(json.get("mode").and_then(JsonValue::as_str), Some("digest"));
+        assert_eq!(
+            json.get("graph_loaded").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            json.get("max_tokens").and_then(JsonValue::as_i64),
+            Some(600)
+        );
+        assert!(json.get("token_savings").is_some());
+        assert!(
+            json.get("top_facts")
+                .and_then(JsonValue::as_array)
+                .is_some()
+        );
+        assert!(
+            json.get("synthesized_skills")
+                .and_then(JsonValue::as_array)
+                .is_some()
+        );
+
+        let zero_skills = parse_learn_args(&s(&[
+            "--target",
+            &target,
+            "--digest",
+            "--max-tokens",
+            "600",
+            "--max-skills",
+            "0",
+        ]))?;
+        let (digest_zero, _) = build_learn_digest_with_home(&dir, &zero_skills, None)?;
+        assert!(digest_zero.synthesized_skills.is_empty());
+
+        assert_eq!(
+            cmd_learn(&s(&[
+                "--target",
+                &target,
+                "--digest",
+                "--max-tokens",
+                "600",
+                "--json"
+            ])),
+            0
+        );
+        assert_eq!(
+            cmd_learn(&s(&[
+                "--target",
+                &target,
+                "--digest",
+                "--max-tokens",
+                "600"
+            ])),
+            0
+        );
+        assert!(!dir.join(".agents").join(REPO_KNOWLEDGE_FILE).exists());
+
+        assert_eq!(cmd_learn(&s(&["--target", &target, "--write"])), 0);
+        let (_, loaded_after) = build_learn_digest_with_home(&dir, &parsed, None)?;
+        assert!(loaded_after);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

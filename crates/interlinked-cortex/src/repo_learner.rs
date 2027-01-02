@@ -12,6 +12,7 @@ use interlinked_crypto::{blake3_hash, sha256_bytes};
 mod distill;
 
 pub use distill::GitCommitInput;
+pub(crate) use distill::redact_secrets;
 
 use crate::CortexError;
 use crate::token_budget::estimate_bpe_tokens;

@@ -20,6 +20,7 @@ pub use codec_helper_worker::{CodecHelperKind, CodecJobReceipt, dispatch_codec_h
 pub use gpu_fallback_shell::{
     AdaptiveFrameReceipt, AdaptiveShellBackend, DeviceFaultKind, ShellRenderTier,
 };
+pub use interlinked_dispatch::{SseChatMessage, SseEventKind, SseEventRecord, SseEventRing};
 pub use live_worker_exec::run_real_helper_probe;
 pub use vsock_display_bridge::{
     GUEST_CID_MIN, GuestSurfaceMount, MAX_VSOCK_FRAME_BYTES, MicroVmCompositorSession,

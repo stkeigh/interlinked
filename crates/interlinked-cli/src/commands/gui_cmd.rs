@@ -450,6 +450,7 @@ pub(super) fn apply_pending_vcs_action(
         Ok(banner) => {
             let (branch, local, remote, unstaged, staged) = load_git_vcs_chrome(target_dir);
             app.set_vcs_chrome(branch, local, remote, unstaged, staged);
+            super::gui_view::hydrate_vcs_diff_hunks(app, target_dir);
             app.status_banner = banner.clone();
             app.shell.emit_notifier(mia_gui::Notifier {
                 mask: mia_gui::NotifierMask::ND_VCS,
@@ -691,6 +692,7 @@ pub(super) fn hydrate_tabbed_workstation_app_with_options(
     app.set_commit_log_meta(authors, dates);
     let (branch, local, remote, unstaged, staged) = load_git_vcs_chrome(root);
     app.set_vcs_chrome(branch, local, remote, unstaged, staged);
+    super::gui_view::hydrate_vcs_diff_hunks(&mut app, root);
     let lane_rows = u32::try_from(topo.commit_count()).unwrap_or(0);
     let lane_slices = LaneCheckpoints::build(&topo).layout_range(&topo, 0, lane_rows);
     let layers = load_drongo_layers(root, &effective_files);

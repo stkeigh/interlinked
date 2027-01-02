@@ -173,7 +173,7 @@ pub(super) fn ingest_commit_lesson_impl(
     fact_ids
 }
 
-fn redact_secrets(text: &str) -> String {
+pub(crate) fn redact_secrets(text: &str) -> String {
     if scan_secrets(text).is_empty() {
         return text.to_string();
     }

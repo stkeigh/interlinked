@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use interlinked_core::json::{JsonValue, parse_json};
 use interlinked_dispatch::{
-    DispatchRouter, Principal, RouteOutcome, RouteRequest, RouteStatus, ViewNode, render_view_html,
-    view_node_to_json,
+    DispatchRouter, Principal, RouteOutcome, RouteRequest, RouteStatus, SseChatMessage,
+    SseEventKind, SseEventRecord, SseEventRing, ViewNode, render_view_html, view_node_to_json,
 };
 use interlinked_model::FocusEpoch;
 use interlinked_surface_proto::HostKillSwitch;
@@ -92,8 +92,16 @@ pub struct DualPlaceWebBridge<M: Send + 'static> {
     local_addr: SocketAddr,
     state: Arc<Mutex<(M, DispatchRouter<M>)>>,
     kill_switch: Arc<Mutex<HostKillSwitch>>,
+    event_ring: Arc<Mutex<SseEventRing>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+struct BridgeContext<M> {
+    state: Arc<Mutex<(M, DispatchRouter<M>)>>,
+    kill_switch: Arc<Mutex<HostKillSwitch>>,
+    event_ring: Arc<Mutex<SseEventRing>>,
+    remote_principal: Principal,
 }
 
 impl<M: Send + 'static> DualPlaceWebBridge<M> {
@@ -104,6 +112,16 @@ impl<M: Send + 'static> DualPlaceWebBridge<M> {
         config: WebBridgeConfig,
     ) -> Result<Self, AdapterError> {
         validate_bridge_config(&config)?;
+        let initial_view = {
+            let guard = state
+                .lock()
+                .map_err(|_| AdapterError::WebBridge("bridge state mutex poisoned".to_string()))?;
+            guard.1.project_view(&guard.0)
+        };
+        let mut initial_ring = SseEventRing::new();
+        let _ = initial_ring.push_view(&initial_view);
+        let event_ring = Arc::new(Mutex::new(initial_ring));
+
         let listener = TcpListener::bind(config.bind_addr)
             .map_err(|err| AdapterError::WebBridge(format!("bind failed: {err}")))?;
         let local_addr = listener
@@ -113,21 +131,18 @@ impl<M: Send + 'static> DualPlaceWebBridge<M> {
         let kill_switch = Arc::new(Mutex::new(HostKillSwitch::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let worker_state = Arc::clone(&state);
-        let worker_ks = Arc::clone(&kill_switch);
+        let ctx = BridgeContext {
+            state: Arc::clone(&state),
+            kill_switch: Arc::clone(&kill_switch),
+            event_ring: Arc::clone(&event_ring),
+            remote_principal: config.remote_principal,
+        };
         let worker_stop = Arc::clone(&stop);
-        let remote_principal = config.remote_principal;
 
         let handle = thread::Builder::new()
             .name("web-dual-place-bridge".to_string())
             .spawn(move || {
-                run_accept_loop(
-                    listener,
-                    worker_state,
-                    worker_ks,
-                    remote_principal,
-                    worker_stop,
-                );
+                run_accept_loop(listener, &ctx, &worker_stop);
             })
             .map_err(|err| AdapterError::WebBridge(format!("spawn failed: {err}")))?;
 
@@ -135,6 +150,7 @@ impl<M: Send + 'static> DualPlaceWebBridge<M> {
             local_addr,
             state,
             kill_switch,
+            event_ring,
             stop,
             worker: Some(handle),
         })
@@ -161,6 +177,16 @@ impl<M: Send + 'static> DualPlaceWebBridge<M> {
         Ok(guard.1.project_view(&guard.0))
     }
 
+    /// Projects the current [`ViewNode`] from shared state and appends it to the SSE event ring.
+    pub fn publish_current_view(&self) -> Result<SseEventRecord, AdapterError> {
+        let view = self.current_view()?;
+        let mut ring = self
+            .event_ring
+            .lock()
+            .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+        Ok(ring.push_view(&view))
+    }
+
     /// Applies a local desktop route dispatch directly against the shared model and router.
     pub fn apply_local_desktop_action(
         &self,
@@ -168,19 +194,65 @@ impl<M: Send + 'static> DualPlaceWebBridge<M> {
         principal: Principal,
         payload: JsonValue,
     ) -> Result<RouteOutcome, AdapterError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| AdapterError::WebBridge("bridge state mutex poisoned".to_string()))?;
-        let focus_epoch = guard.1.current_focus_epoch();
-        let req = RouteRequest {
-            path: route.into(),
-            principal,
-            focus_epoch,
-            payload,
+        let outcome = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| AdapterError::WebBridge("bridge state mutex poisoned".to_string()))?;
+            let focus_epoch = guard.1.current_focus_epoch();
+            let req = RouteRequest {
+                path: route.into(),
+                principal,
+                focus_epoch,
+                payload,
+            };
+            let (model, router) = &mut *guard;
+            router.dispatch(model, req)
         };
-        let (model, router) = &mut *guard;
-        Ok(router.dispatch(model, req))
+        if outcome.status == RouteStatus::Ok {
+            let mut ring = self
+                .event_ring
+                .lock()
+                .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+            let _ = ring.push_view(&outcome.view);
+        }
+        Ok(outcome)
+    }
+
+    /// Posts a local desktop chat message (`is_local = true`) into the SSE event ring.
+    ///
+    /// Local hardware chat continues to succeed even after the `Esc` kill-switch is latched.
+    pub fn post_local_chat(
+        &self,
+        sender: &str,
+        text: &str,
+    ) -> Result<SseChatMessage, AdapterError> {
+        let mut ring = self
+            .event_ring
+            .lock()
+            .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+        let (_record, message) = ring
+            .push_chat(sender, text, true)
+            .map_err(|err| AdapterError::WebBridge(err.to_string()))?;
+        Ok(message)
+    }
+
+    /// Returns up to `limit` most recent chat messages in chronological order.
+    pub fn recent_chat(&self, limit: usize) -> Result<Vec<SseChatMessage>, AdapterError> {
+        let ring = self
+            .event_ring
+            .lock()
+            .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+        Ok(ring.recent_chat(limit))
+    }
+
+    /// Returns the most recently assigned monotonic SSE event ID.
+    pub fn latest_event_id(&self) -> Result<u64, AdapterError> {
+        let ring = self
+            .event_ring
+            .lock()
+            .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+        Ok(ring.latest_id())
     }
 
     /// Triggers the monotonic hardware `Esc` [`HostKillSwitch`] and latches the router's
@@ -199,6 +271,13 @@ impl<M: Send + 'static> DualPlaceWebBridge<M> {
                 .lock()
                 .map_err(|_| AdapterError::WebBridge("bridge state mutex poisoned".to_string()))?;
             guard.1.trigger_kill_switch();
+        }
+        {
+            let mut ring = self
+                .event_ring
+                .lock()
+                .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+            let _ = ring.push_kill_switch_revoked(epoch);
         }
         Ok(epoch)
     }
@@ -245,10 +324,8 @@ fn validate_bridge_config(config: &WebBridgeConfig) -> Result<(), AdapterError> 
 
 fn run_accept_loop<M: Send + 'static>(
     listener: TcpListener,
-    state: Arc<Mutex<(M, DispatchRouter<M>)>>,
-    kill_switch: Arc<Mutex<HostKillSwitch>>,
-    remote_principal: Principal,
-    stop: Arc<AtomicBool>,
+    ctx: &BridgeContext<M>,
+    stop: &AtomicBool,
 ) {
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
@@ -258,7 +335,7 @@ fn run_accept_loop<M: Send + 'static>(
                 }
                 let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                handle_connection(&mut stream, &state, &kill_switch, remote_principal);
+                handle_connection(&mut stream, ctx);
             }
             Err(_) => {
                 if stop.load(Ordering::Acquire) {
@@ -306,14 +383,9 @@ impl HttpResponse {
     }
 }
 
-fn handle_connection<M>(
-    stream: &mut TcpStream,
-    state: &Arc<Mutex<(M, DispatchRouter<M>)>>,
-    kill_switch: &Arc<Mutex<HostKillSwitch>>,
-    remote_principal: Principal,
-) {
+fn handle_connection<M>(stream: &mut TcpStream, ctx: &BridgeContext<M>) {
     let response = match read_http_request(stream) {
-        Ok(req) => route_http_request(&req, state, kill_switch, remote_principal),
+        Ok(req) => route_http_request(&req, ctx),
         Err(HttpReadError::PayloadTooLarge) => {
             HttpResponse::error_json("413 Payload Too Large", "request exceeds 16 KiB limit")
         }
@@ -431,12 +503,7 @@ fn parse_content_length(headers: &BTreeMap<String, String>) -> Result<usize, Htt
     }
 }
 
-fn route_http_request<M>(
-    req: &ParsedHttpRequest,
-    state: &Arc<Mutex<(M, DispatchRouter<M>)>>,
-    kill_switch: &Arc<Mutex<HostKillSwitch>>,
-    remote_principal: Principal,
-) -> HttpResponse {
+fn route_http_request<M>(req: &ParsedHttpRequest, ctx: &BridgeContext<M>) -> HttpResponse {
     if !is_allowed_loopback_origin(req.headers.get("origin").map(String::as_str)) {
         return HttpResponse::error_json("403 Forbidden", "forbidden origin");
     }
@@ -448,12 +515,14 @@ fn route_http_request<M>(
 
     let path = req.target.split('?').next().unwrap_or(req.target.as_str());
     match (req.method.as_str(), path) {
-        ("GET", "/") => render_get_view(state, GetKind::Html),
-        ("GET", "/view.json") => render_get_view(state, GetKind::Json),
-        ("GET", "/events") => render_get_view(state, GetKind::Sse),
+        ("GET", "/") => render_get_view(&ctx.state, GetKind::Html),
+        ("GET", "/view.json") => render_get_view(&ctx.state, GetKind::Json),
+        ("GET", "/events") => render_get_events(req, &ctx.state, &ctx.event_ring),
+        ("POST", "/chat") => handle_post_chat(&req.body, &ctx.kill_switch, &ctx.event_ring),
+        ("POST", "/dispatch") => handle_post_dispatch(&req.body, ctx),
         ("POST", p) if p.starts_with("/action/") => {
             let route = &p["/action/".len()..];
-            handle_post_action(route, &req.body, state, kill_switch, remote_principal)
+            handle_post_action(route, &req.body, ctx)
         }
         _ => HttpResponse::error_json("404 Not Found", "route not found"),
     }
@@ -462,7 +531,6 @@ fn route_http_request<M>(
 enum GetKind {
     Html,
     Json,
-    Sse,
 }
 
 fn render_get_view<M>(state: &Arc<Mutex<(M, DispatchRouter<M>)>>, kind: GetKind) -> HttpResponse {
@@ -478,37 +546,132 @@ fn render_get_view<M>(state: &Arc<Mutex<(M, DispatchRouter<M>)>>, kind: GetKind)
             body: render_view_html(&view),
         },
         GetKind::Json => HttpResponse::json("200 OK", view_node_to_json(&view).to_compact_string()),
-        GetKind::Sse => {
-            let json = view_node_to_json(&view).to_compact_string();
-            HttpResponse {
-                status_line: "200 OK",
-                content_type: "text/event-stream",
-                extra_headers: "Cache-Control: no-cache\r\n",
-                body: format!("event: view\ndata: {json}\n\n"),
-            }
-        }
     }
 }
 
-fn handle_post_action<M>(
-    route: &str,
-    body: &[u8],
+fn render_get_events<M>(
+    req: &ParsedHttpRequest,
     state: &Arc<Mutex<(M, DispatchRouter<M>)>>,
+    event_ring: &Arc<Mutex<SseEventRing>>,
+) -> HttpResponse {
+    let last_event_id = req
+        .headers
+        .get("last-event-id")
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+
+    let records = match event_ring.lock() {
+        Ok(ring) => ring.events_since(last_event_id),
+        Err(_) => {
+            return HttpResponse::error_json("500 Internal Server Error", "event ring poisoned");
+        }
+    };
+
+    let mut body = String::new();
+    for record in &records {
+        body.push_str(&record.format_wire());
+    }
+    if records.is_empty() && last_event_id.is_none() {
+        let view = match state.lock() {
+            Ok(guard) => guard.1.project_view(&guard.0),
+            Err(_) => {
+                return HttpResponse::error_json("500 Internal Server Error", "state poisoned");
+            }
+        };
+        let fallback = SseEventRecord {
+            id: 0,
+            kind: SseEventKind::ViewSnapshot,
+            payload_json: view_node_to_json(&view).to_compact_string(),
+        };
+        body.push_str(&fallback.format_wire());
+    }
+
+    HttpResponse {
+        status_line: "200 OK",
+        content_type: "text/event-stream",
+        extra_headers: "Cache-Control: no-cache\r\n",
+        body,
+    }
+}
+
+fn handle_post_chat(
+    body: &[u8],
     kill_switch: &Arc<Mutex<HostKillSwitch>>,
-    remote_principal: Principal,
+    event_ring: &Arc<Mutex<SseEventRing>>,
+) -> HttpResponse {
+    let ks_revoked = kill_switch.lock().map(|ks| ks.is_revoked()).unwrap_or(true);
+    if ks_revoked {
+        return HttpResponse::error_json("403 Forbidden", "kill-switch revoked remote chat");
+    }
+
+    let payload = match parse_required_json_body(body) {
+        Ok(val) => val,
+        Err(msg) => return HttpResponse::error_json("400 Bad Request", msg),
+    };
+    let Some(sender) = payload.get("sender").and_then(JsonValue::as_str) else {
+        return HttpResponse::error_json("400 Bad Request", "missing chat sender");
+    };
+    let Some(text) = payload.get("text").and_then(JsonValue::as_str) else {
+        return HttpResponse::error_json("400 Bad Request", "missing chat text");
+    };
+
+    let msg = match event_ring.lock() {
+        Ok(mut ring) => match ring.push_chat(sender, text, false) {
+            Ok((_record, message)) => message,
+            Err(err) => return HttpResponse::error_json("400 Bad Request", &err.to_string()),
+        },
+        Err(_) => {
+            return HttpResponse::error_json("500 Internal Server Error", "event ring poisoned");
+        }
+    };
+
+    let mut resp = BTreeMap::new();
+    resp.insert("ok".to_string(), JsonValue::Bool(true));
+    resp.insert(
+        "id".to_string(),
+        JsonValue::Int(i64::try_from(msg.id).unwrap_or(i64::MAX)),
+    );
+    resp.insert("sender".to_string(), JsonValue::Str(msg.sender));
+    resp.insert("text".to_string(), JsonValue::Str(msg.text));
+    resp.insert("is_local".to_string(), JsonValue::Bool(msg.is_local));
+    HttpResponse::json("200 OK", JsonValue::Object(resp).to_compact_string())
+}
+
+fn handle_post_dispatch<M>(body: &[u8], ctx: &BridgeContext<M>) -> HttpResponse {
+    let envelope = match parse_required_json_body(body) {
+        Ok(val) => val,
+        Err(msg) => return HttpResponse::error_json("400 Bad Request", msg),
+    };
+    let Some(route) = envelope.get("route").and_then(JsonValue::as_str) else {
+        return HttpResponse::error_json("400 Bad Request", "missing dispatch route");
+    };
+    let payload = envelope.get("payload").cloned().unwrap_or(JsonValue::Null);
+    dispatch_remote_action(route, payload, ctx)
+}
+
+fn handle_post_action<M>(route: &str, body: &[u8], ctx: &BridgeContext<M>) -> HttpResponse {
+    let payload = match parse_action_payload(body) {
+        Ok(val) => val,
+        Err(msg) => return HttpResponse::error_json("400 Bad Request", msg),
+    };
+    dispatch_remote_action(route, payload, ctx)
+}
+
+fn dispatch_remote_action<M>(
+    route: &str,
+    payload: JsonValue,
+    ctx: &BridgeContext<M>,
 ) -> HttpResponse {
     if route.is_empty() || route.contains("..") || route.chars().any(char::is_control) {
         return HttpResponse::error_json("400 Bad Request", "invalid action route");
     }
 
-    let payload = match parse_action_payload(body) {
-        Ok(val) => val,
-        Err(msg) => return HttpResponse::error_json("400 Bad Request", msg),
-    };
+    let ks_revoked = ctx
+        .kill_switch
+        .lock()
+        .map(|ks| ks.is_revoked())
+        .unwrap_or(true);
 
-    let ks_revoked = kill_switch.lock().map(|ks| ks.is_revoked()).unwrap_or(true);
-
-    let outcome = match state.lock() {
+    let outcome = match ctx.state.lock() {
         Ok(mut guard) => {
             if ks_revoked {
                 guard.1.trigger_kill_switch();
@@ -516,7 +679,7 @@ fn handle_post_action<M>(
             let focus_epoch = extract_focus_epoch(&payload, guard.1.current_focus_epoch());
             let req = RouteRequest {
                 path: route.to_string(),
-                principal: remote_principal,
+                principal: ctx.remote_principal,
                 focus_epoch,
                 payload,
             };
@@ -526,7 +689,21 @@ fn handle_post_action<M>(
         Err(_) => return HttpResponse::error_json("500 Internal Server Error", "state poisoned"),
     };
 
+    if outcome.status == RouteStatus::Ok
+        && let Ok(mut ring) = ctx.event_ring.lock()
+    {
+        let _ = ring.push_view(&outcome.view);
+    }
+
     encode_action_outcome(&outcome)
+}
+
+fn parse_required_json_body(body: &[u8]) -> Result<JsonValue, &'static str> {
+    let text = std::str::from_utf8(body).map_err(|_| "invalid utf-8 body")?;
+    if text.trim().is_empty() {
+        return Err("empty JSON body");
+    }
+    parse_json(text).map_err(|_| "invalid JSON body")
 }
 
 fn parse_action_payload(body: &[u8]) -> Result<JsonValue, &'static str> {
@@ -838,7 +1015,8 @@ mod tests {
         )?;
         assert!(h_sse.starts_with("HTTP/1.1 200 OK"));
         assert!(h_sse.contains("Content-Type: text/event-stream"));
-        assert_eq!(b_sse, format!("event: view\ndata: {expected_json}\n\n"));
+        assert!(b_sse.starts_with("id: "));
+        assert!(b_sse.ends_with(&format!("\nevent: view\ndata: {expected_json}\n\n")));
         Ok(())
     }
 
@@ -917,6 +1095,58 @@ mod tests {
         )?;
         assert_eq!(desktop_after_ks.status, RouteStatus::Ok);
         assert!(render_view_html(&desktop_after_ks.view).contains("rev=0 actor=desktop-reset"));
+
+        bridge.stop();
+        Ok(())
+    }
+
+    #[test]
+    fn dual_place_bridge_chat_validation_and_last_event_id_replay() -> TestResult {
+        let state = make_shared_state();
+        let config = WebBridgeConfig::loopback_default(remote_web_principal());
+        let mut bridge = DualPlaceWebBridge::start(state, config)?;
+        let addr = bridge.local_addr();
+        let port = addr.port();
+
+        assert_eq!(bridge.latest_event_id()?, 1);
+
+        // Reject invalid / empty chat payloads with 400 Bad Request.
+        for bad_body in ["", "{not-json", r#"{"sender":"","text":"hi"}"#] {
+            let (head, _) = send_raw_http(
+                addr,
+                &format!(
+                    "POST /chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{bad_body}",
+                    bad_body.len()
+                ),
+            )?;
+            assert!(head.starts_with("HTTP/1.1 400 Bad Request"));
+        }
+
+        let local = bridge.post_local_chat("desktop", "hello-local")?;
+        assert_eq!(local.id, 2);
+        assert_eq!(bridge.latest_event_id()?, 2);
+
+        let chat_body = r#"{"sender":"web","text":"hello-web"}"#;
+        let (h_ok, b_ok) = send_raw_http(
+            addr,
+            &format!(
+                "POST /chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{chat_body}",
+                chat_body.len()
+            ),
+        )?;
+        assert!(h_ok.starts_with("HTTP/1.1 200 OK"));
+        assert!(b_ok.contains(r#""ok":true"#));
+        assert!(b_ok.contains(r#""is_local":false"#));
+        assert_eq!(bridge.latest_event_id()?, 3);
+        assert_eq!(bridge.recent_chat(5)?.len(), 2);
+
+        let (h_ev, b_ev) = send_raw_http(
+            addr,
+            &format!("GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nLast-Event-ID: 2\r\n\r\n"),
+        )?;
+        assert!(h_ev.starts_with("HTTP/1.1 200 OK"));
+        assert!(b_ev.starts_with("id: 3\nevent: chat\n"));
+        assert!(!b_ev.contains("hello-local"));
 
         bridge.stop();
         Ok(())
