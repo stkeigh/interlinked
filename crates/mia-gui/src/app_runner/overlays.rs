@@ -6,7 +6,7 @@ use super::creative_overlay::{
     emit_creative_hud_overlay, emit_creative_nav_labels, emit_share_status_badge,
     share_badge_reserve_logical,
 };
-use super::{STARTER_EDITOR_PATH, STARTER_EDITOR_SOURCE};
+use super::{STARTER_EDITOR_PATH, STARTER_EDITOR_SOURCE, VcsDiffPanelState};
 use crate::planar_mesh::{AreaId, RegionSlot, ScreenOverrideMode, SpaceKind};
 use crate::shell::WorkstationShell;
 use crate::space_agent::{AgentMode, QuickAskEphemeralReceipt, SpacePart, WorkerTypestate};
@@ -162,6 +162,9 @@ pub(super) struct OverlayBuildCtx<'a> {
     pub(super) vcs_remote_branches: &'a [String],
     pub(super) vcs_unstaged: &'a [String],
     pub(super) vcs_staged: &'a [String],
+    pub(super) vcs_diff_panel: &'a VcsDiffPanelState,
+    pub(super) vcs_commit_draft: &'a str,
+    pub(super) vcs_commit_draft_focused: bool,
     pub(super) prompt_draft: &'a mut String,
     pub(super) focused_area: AreaId,
     pub(super) show_quick_ask_hud: bool,
@@ -1244,8 +1247,7 @@ fn emit_vcs_commit_panel_body(
     single_line_row(ui, 16.0, &staged_h, 11.0, 0x8B93_A7FF);
     emit_vcs_file_rows(ui, ctx.vcs_staged, max_chars, 0x5DCA_A5FF);
     ui.spacer();
-    single_line_row(ui, 16.0, "COMMIT MESSAGE", 11.0, 0x8B93_A7FF);
-    single_line_row(ui, 18.0, &subject, 12.0, 0xD6D9_E0FF);
+    super::vcs_diff_overlay::emit_vcs_diff_and_draft_sections(ui, ctx, max_chars);
 }
 
 fn emit_vcs_file_rows(ui: &mut UiBuilder<'_>, files: &[String], max_chars: usize, color: u32) {
@@ -1584,10 +1586,11 @@ fn render_area_footer(
             )
         }
         SpaceKind::Vcs => format!(
-            "{}  |  {} commits  |  WIP {}  |  Ctrl+Shift+S Stage  |  Scroll graph",
+            "{}  |  {} commits  |  WIP {}  |  Hunks {}  |  n/p Hunk | c Draft | Ctrl+Shift+S Stage",
             ctx.vcs_branch,
             ctx.shell.vcs.state().visible_lanes.len(),
-            ctx.vcs_unstaged.len() + ctx.vcs_staged.len()
+            ctx.vcs_unstaged.len() + ctx.vcs_staged.len(),
+            ctx.vcs_diff_panel.hunks.len()
         ),
         SpaceKind::Agent => format!(
             "WAL Deltas: {}  |  Enter: Submit Prompt  |  Alt+/: Ephemeral Quick-Ask",

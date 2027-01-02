@@ -75,6 +75,7 @@ pub(super) fn emit_creative_nav_labels(
     single_line_row(ui, 16.0, "Arrows: Nudge", 11.0, 0x8AAD_F4FF);
     single_line_row(ui, 16.0, "[ / ]: Step Tick", 11.0, 0x8AAD_F4FF);
     single_line_row(ui, 16.0, "Ctrl+Z/Y | Ctrl+S", 11.0, 0x8AAD_F4FF);
+    single_line_row(ui, 16.0, "P: PNG | V: SVG | D: DXF", 11.0, 0x98C3_79FF);
 }
 
 /// Renders a floating legible HUD over `SpaceCreative`'s main viewport without occluding
@@ -88,7 +89,7 @@ pub(super) fn emit_creative_hud_overlay(
 ) {
     let [rx, ry, rw, rh] = rect_px;
     let hud_w = (rw - 24).clamp(160, 420).min(rw.saturating_sub(12));
-    let hud_h = 112.min(rh.saturating_sub(36));
+    let hud_h = 130.min(rh.saturating_sub(36));
     if hud_w <= 64 || hud_h <= 48 {
         return;
     }
@@ -120,6 +121,10 @@ pub(super) fn emit_creative_hud_overlay(
     );
     let tick_line = sanitize_ascii_line(&format!("FRAME: {frame} | TICK: {tick_raw}"), max_chars);
     let save_line = sanitize_ascii_line(save_label, max_chars);
+    let export_raw = creative
+        .last_export_summary()
+        .map_or_else(|| "EXPORT: (none)".to_owned(), |s| format!("EXPORT: {s}"));
+    let export_line = sanitize_ascii_line(&export_raw, max_chars);
 
     let vis = VisualStyle::solid(0x161B_24E6)
         .radius(6.0)
@@ -149,6 +154,7 @@ pub(super) fn emit_creative_hud_overlay(
                     single_line_row(ui, 17.0, &offset_line, 11.5, 0xA5AD_CBFF);
                     single_line_row(ui, 17.0, &tick_line, 11.5, 0xE5C0_7BFF);
                     single_line_row(ui, 17.0, &save_line, 11.5, save_color);
+                    single_line_row(ui, 17.0, &export_line, 11.0, 0x56B6_C2FF);
                 },
             );
         },

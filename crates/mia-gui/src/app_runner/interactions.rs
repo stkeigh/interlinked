@@ -11,6 +11,7 @@ use mia_gpu::{KeyCode, ModifiersState};
 use super::{PendingVcsAction, WorkstationApp};
 use crate::planar_mesh::{AreaId, RegionSlot, SpaceKind};
 use crate::rna_notifier::{Notifier, NotifierAction, NotifierMask};
+use crate::space_creative::{CreativeExportArtifact, CreativeExportKind};
 
 impl WorkstationApp {
     /// Promotes the newest unpromoted idea in [`Self::command_controller`] to a
@@ -200,6 +201,127 @@ impl WorkstationApp {
         self.vcs_commit_draft.clone_from(&sanitized);
         self.overlay_dirty = true;
         sanitized
+    }
+
+    /// Sets focus state for the inline `2: Drongo` commit-draft editor overlay.
+    pub fn focus_vcs_commit_draft(&mut self, focused: bool) {
+        self.vcs_commit_draft_focused = focused;
+        self.status_banner = if focused {
+            "VCS commit draft focused (Enter commit | Esc cancel)".to_owned()
+        } else {
+            "VCS commit draft unfocused".to_owned()
+        };
+        self.overlay_dirty = true;
+    }
+
+    /// Appends `text` to [`Self::vcs_commit_draft`], stripping control characters and capping
+    /// the total draft at 256 UTF-8 bytes on a valid char boundary.
+    pub fn append_vcs_commit_draft_text(&mut self, text: &str) {
+        let mut changed = false;
+        for ch in text.chars().filter(|c| !c.is_control()) {
+            if self.vcs_commit_draft.len() + ch.len_utf8() > 256 {
+                break;
+            }
+            self.vcs_commit_draft.push(ch);
+            changed = true;
+        }
+        if changed {
+            self.overlay_dirty = true;
+        }
+    }
+
+    /// Removes the last Unicode scalar value from [`Self::vcs_commit_draft`].
+    pub fn backspace_vcs_commit_draft(&mut self) {
+        if self.vcs_commit_draft.pop().is_some() {
+            self.overlay_dirty = true;
+        }
+    }
+
+    /// Submits [`Self::vcs_commit_draft`] as a staged commit via [`Self::queue_vcs_commit`],
+    /// clearing the draft and focus on success.
+    pub fn submit_vcs_commit_draft(&mut self) -> bool {
+        let draft = self.vcs_commit_draft.clone();
+        if self.queue_vcs_commit(&draft) {
+            self.vcs_commit_draft.clear();
+            self.vcs_commit_draft_focused = false;
+            return true;
+        }
+        false
+    }
+
+    /// Handles unmodified keyboard navigation and commit-draft control keys in `SpaceKind::Vcs`.
+    /// Printable characters while focused arrive via `WindowEvent::TextInput` (`on_text_input`).
+    pub(super) fn handle_vcs_key(&mut self, code: KeyCode, _shift: bool) -> bool {
+        if self.vcs_commit_draft_focused {
+            match code {
+                KeyCode::Backspace => self.backspace_vcs_commit_draft(),
+                KeyCode::Enter => {
+                    let _ = self.submit_vcs_commit_draft();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        match code {
+            KeyCode::Down | KeyCode::Char('n' | 'N' | ']') => {
+                let _ = self.cycle_vcs_diff_hunk(true);
+                true
+            }
+            KeyCode::Up | KeyCode::Char('p' | 'P' | '[') => {
+                let _ = self.cycle_vcs_diff_hunk(false);
+                true
+            }
+            KeyCode::Char('c' | 'C' | 'i' | 'I') => {
+                self.focus_vcs_commit_draft(true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Triggers a deterministic pure Sans-I/O export (`PNG`, `SVG`, or `DXF R12`) of the active
+    /// `SpaceCreative` viewport, caches the cloned artifact in [`Self::last_creative_export`],
+    /// emits [`NotifierMask::ND_CREATIVE`], and updates [`Self::status_banner`].
+    pub fn trigger_creative_export(
+        &mut self,
+        kind: CreativeExportKind,
+    ) -> Result<CreativeExportArtifact, String> {
+        let result = match kind {
+            CreativeExportKind::Png => self
+                .shell
+                .creative
+                .export_png_rgba(256, 256)
+                .map_err(|e| e.to_string()),
+            CreativeExportKind::Svg => self
+                .shell
+                .creative
+                .export_svg_document(256, 256)
+                .map_err(|e| e.to_string()),
+            CreativeExportKind::Dxf => self.shell.creative.export_dxf_r12(),
+        };
+        match result {
+            Ok(artifact) => {
+                self.status_banner = format!("Exported {}", artifact.summary);
+                self.last_creative_export = Some(artifact.clone());
+                self.shell.emit_notifier(Notifier {
+                    mask: NotifierMask::ND_CREATIVE,
+                    action: NotifierAction::Saved,
+                    target: None,
+                });
+                self.overlay_dirty = true;
+                Ok(artifact)
+            }
+            Err(err) => {
+                self.status_banner = format!("Studio export failed: {err}");
+                self.overlay_dirty = true;
+                Err(err)
+            }
+        }
+    }
+
+    /// Drains and returns the most recent [`CreativeExportArtifact`] produced in `SpaceCreative`.
+    pub fn take_last_creative_export(&mut self) -> Option<CreativeExportArtifact> {
+        self.last_creative_export.take()
     }
 
     pub(super) fn try_handle_space_ctrl_chord(
@@ -707,5 +829,192 @@ mod tests {
         );
         assert_eq!(app.shell.creative.canvas_offset(), (0.0, 0.0));
         assert!(app.shell.creative.is_clean());
+    }
+
+    #[test]
+    fn vcs_diff_hunk_cycling_draft_editing_and_share_kill_precedence() {
+        use super::super::VcsDiffHunkPreview;
+
+        let none = ModifiersState::default();
+        let mut app = WorkstationApp::new_tabbed([1280, 720]);
+        app.switch_tab(SpaceKind::Vcs);
+        app.set_vcs_chrome(
+            "main",
+            vec!["main".to_owned()],
+            vec!["origin/main".to_owned()],
+            Vec::new(),
+            vec!["src/lib.rs".to_owned()],
+        );
+        app.set_vcs_diff_hunks(vec![
+            VcsDiffHunkPreview {
+                file_path: "src/alpha.rs".to_owned(),
+                old_start: 1,
+                new_start: 1,
+                added: 2,
+                removed: 1,
+                preview_lines: vec![
+                    "@@ -1,3 +1,4 @@".to_owned(),
+                    " fn demo() {".to_owned(),
+                    "-    let a = 1;".to_owned(),
+                    "+    let a = 2;".to_owned(),
+                ],
+            },
+            VcsDiffHunkPreview {
+                file_path: "src/beta.rs".to_owned(),
+                old_start: 10,
+                new_start: 12,
+                added: 1,
+                removed: 0,
+                preview_lines: vec!["+pub fn extra() {}".to_owned()],
+            },
+        ]);
+        run_step(
+            &mut app,
+            "vcs-diff-init",
+            &[vec![WindowEvent::RedrawRequested]],
+        );
+        let hash_hunk_0 = blake3_hash(app.framebuffer_rgba8());
+        assert_eq!(app.vcs_diff_panel.selected_index, 0);
+
+        // 'n' / Down cycles forward, 'p' / Up cycles back.
+        for (code, expected) in [
+            (KeyCode::Char('n'), 1),
+            (KeyCode::Char('p'), 0),
+            (KeyCode::Down, 1),
+            (KeyCode::Up, 0),
+        ] {
+            run_step(
+                &mut app,
+                "vcs-hunk-cycle",
+                &[vec![WindowEvent::Key {
+                    code,
+                    pressed: true,
+                    modifiers: none,
+                }]],
+            );
+            assert_eq!(app.vcs_diff_panel.selected_index, expected);
+        }
+        run_step(
+            &mut app,
+            "vcs-hunk-1",
+            &[vec![WindowEvent::Key {
+                code: KeyCode::Char('n'),
+                pressed: true,
+                modifiers: none,
+            }]],
+        );
+        let hash_hunk_1 = blake3_hash(app.framebuffer_rgba8());
+        assert_ne!(hash_hunk_1, hash_hunk_0);
+
+        // Press 'c' to focus draft editor, type, backspace, verify framebuffer changes.
+        run_step(
+            &mut app,
+            "vcs-draft-focus",
+            &[vec![
+                WindowEvent::Key {
+                    code: KeyCode::Char('c'),
+                    pressed: true,
+                    modifiers: none,
+                },
+                WindowEvent::TextInput("feat(vcs): live draft!".to_owned()),
+                WindowEvent::Key {
+                    code: KeyCode::Backspace,
+                    pressed: true,
+                    modifiers: none,
+                },
+            ]],
+        );
+        assert!(app.vcs_commit_draft_focused);
+        assert_eq!(app.vcs_commit_draft, "feat(vcs): live draft");
+        let hash_draft_focused = blake3_hash(app.framebuffer_rgba8());
+        assert_ne!(hash_draft_focused, hash_hunk_1);
+
+        // Hardware Esc kill-switch takes precedence over unfocusing commit draft when share is active.
+        assert!(app.toggle_live_share());
+        run_step(
+            &mut app,
+            "vcs-esc-kill-share",
+            &[vec![WindowEvent::Key {
+                code: KeyCode::Escape,
+                pressed: true,
+                modifiers: none,
+            }]],
+        );
+        assert!(!app.share_active);
+        assert!(app.share_kill_switch_revoked);
+        assert!(app.vcs_commit_draft_focused);
+
+        // Second Esc (with share inactive) unfocuses commit draft.
+        run_step(
+            &mut app,
+            "vcs-esc-unfocus",
+            &[vec![WindowEvent::Key {
+                code: KeyCode::Escape,
+                pressed: true,
+                modifiers: none,
+            }]],
+        );
+        assert!(!app.vcs_commit_draft_focused);
+
+        // Re-focus draft, append suffix, and Enter commits + clears draft and focus.
+        run_step(
+            &mut app,
+            "vcs-draft-submit",
+            &[vec![
+                WindowEvent::Key {
+                    code: KeyCode::Char('c'),
+                    pressed: true,
+                    modifiers: none,
+                },
+                WindowEvent::TextInput(" ok".to_owned()),
+                WindowEvent::Key {
+                    code: KeyCode::Enter,
+                    pressed: true,
+                    modifiers: none,
+                },
+            ]],
+        );
+        assert!(!app.vcs_commit_draft_focused);
+        assert!(app.vcs_commit_draft.is_empty());
+        assert_eq!(
+            app.take_pending_vcs_action(),
+            Some(PendingVcsAction::CommitStaged {
+                message: "feat(vcs): live draft ok".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn creative_p_v_d_keys_export_and_update_framebuffer() {
+        let none = ModifiersState::default();
+        let mut app = WorkstationApp::new_tabbed([1280, 720]);
+        app.switch_tab(SpaceKind::Creative);
+        run_step(&mut app, "cr-init", &[vec![WindowEvent::RedrawRequested]]);
+        let hash_initial = blake3_hash(app.framebuffer_rgba8());
+
+        for (code, expected_kind) in [
+            (KeyCode::Char('p'), CreativeExportKind::Png),
+            (KeyCode::Char('v'), CreativeExportKind::Svg),
+            (KeyCode::Char('d'), CreativeExportKind::Dxf),
+        ] {
+            run_step(
+                &mut app,
+                "cr-export-key",
+                &[vec![WindowEvent::Key {
+                    code,
+                    pressed: true,
+                    modifiers: none,
+                }]],
+            );
+            let art = app.take_last_creative_export();
+            assert_eq!(art.as_ref().map(|a| a.kind), Some(expected_kind));
+            assert!(
+                app.shell
+                    .creative
+                    .last_export_summary()
+                    .is_some_and(|s| !s.is_empty())
+            );
+        }
+        assert_ne!(blake3_hash(app.framebuffer_rgba8()), hash_initial);
     }
 }

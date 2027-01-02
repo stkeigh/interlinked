@@ -17,6 +17,9 @@ pub mod space_editor;
 pub mod space_terminal;
 pub mod space_vcs;
 
+pub use app_runner::view_projection::{
+    ROUTE_CREATIVE_EXPORT_DXF, ROUTE_CREATIVE_EXPORT_PNG, ROUTE_CREATIVE_EXPORT_SVG,
+};
 pub use app_runner::{
     MAX_VCS_DIFF_HUNKS, MAX_VCS_DIFF_PREVIEW_LINES, PendingVcsAction, SplitterDragState,
     VcsDiffHunkPreview, VcsDiffPanelState, WorkstationApp,
@@ -53,7 +56,10 @@ pub use space_command_centre::{
     CommandCentreController, CommandCentrePmView, CommandCentreSeamPlugin,
     SpaceCommandCentrePlugin, emit_pm_summary_quads,
 };
-pub use space_creative::{CreativeStrokeTx, CreativeStudioTool, CreativeViewportState};
+pub use space_creative::{
+    CreativeExportArtifact, CreativeExportKind, CreativeStrokeTx, CreativeStudioTool,
+    CreativeViewportState,
+};
 pub use space_editor::{
     CallConeSlotKey, ColumnarProjector, ConeExcerpt, DiagSeverity, DiagnosticSpan,
     EditRouteOutcome, EditorSelection, LspRequestAnchor, ScrollPin, SelectionSet, SkinProfile,

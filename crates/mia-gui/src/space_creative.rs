@@ -10,15 +10,23 @@
 //!   `interlinked-cad-solve` (LM+QR parametric solver), and `interlinked-dsp` (wait-free audio).
 
 use interlinked_cad_solve::{
-    Constraint, ConstraintKind, PointId, SketchPoint, SolveConfig, solve_sketch,
+    Constraint, ConstraintKind, DxfEntity, PointId, SketchPoint, SolveConfig,
+    emit_dxf_r12_document, sketch_points_to_closed_dxf_lines, solve_sketch,
 };
 use interlinked_codec_indd::{InddError, InddLimits, emit_idml_designmap, parse_indd_bytes};
 use interlinked_creative_core::CreativeError;
-use interlinked_creative_core::bezier_path::{CubicBez, QuadBez, cubic_to_quadratics_bounded};
+use interlinked_creative_core::bezier_path::{
+    CubicBez, Point2, QuadBez, cubic_to_quadratics_bounded,
+};
 use interlinked_creative_core::color_cms::{OkLch, RgbF32, linear_to_srgb, oklch_to_linear_srgb};
 use interlinked_creative_core::pdf_cos::{
     PdfGlyphSpan, RedactionBox, redact_and_verify_fail_closed,
 };
+use interlinked_creative_core::raster_export::{
+    MAX_RASTER_DIM, RgbaImage, encode_png_rgba8, verify_png_chunks,
+};
+use interlinked_creative_core::svg_emit::emit_svg_document_from_quads;
+use interlinked_crypto::blake3_hash;
 use interlinked_dsp::AudioRing;
 use interlinked_model::{CoalescableTx, CoalescedHistory, FrameRate, MergeOutcome, Tick};
 use mia_gpu::{
@@ -150,6 +158,41 @@ impl CreativeStudioTool {
     }
 }
 
+/// Supported pure Sans-I/O export formats for `SpaceCreative`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreativeExportKind {
+    Png,
+    Svg,
+    Dxf,
+}
+
+impl CreativeExportKind {
+    /// Returns the canonical lowercase format identifier (`"png"`, `"svg"`, `"dxf"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Svg => "svg",
+            Self::Dxf => "dxf",
+        }
+    }
+
+    /// Returns the file extension without leading dot (`"png"`, `"svg"`, `"dxf"`).
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+/// Deterministic in-memory export artifact produced by [`CreativeViewportState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreativeExportArtifact {
+    pub kind: CreativeExportKind,
+    pub bytes: Vec<u8>,
+    pub summary: String,
+    pub blake3_hex: String,
+}
+
 /// Interactive state for a 3D/CAD and rational-timeline creative viewport.
 pub struct CreativeViewportState {
     pub active_tool: CreativeStudioTool,
@@ -163,6 +206,7 @@ pub struct CreativeViewportState {
     frame_rate: FrameRate,
     canvas_offset: (f64, f64),
     history: CoalescedHistory<(f64, f64), CreativeStrokeTx>,
+    last_export_summary: Option<String>,
 }
 
 impl Default for CreativeViewportState {
@@ -198,6 +242,7 @@ impl CreativeViewportState {
             frame_rate,
             canvas_offset: (0.0, 0.0),
             history: CoalescedHistory::new(),
+            last_export_summary: None,
         }
     }
 
@@ -452,6 +497,184 @@ impl CreativeViewportState {
         peak
     }
 
+    /// Returns the summary string of the most recent export artifact, if any.
+    #[must_use]
+    pub fn last_export_summary(&self) -> Option<&str> {
+        self.last_export_summary.as_deref()
+    }
+
+    /// Rasterizes the active studio canvas (background, origin axes, and shifted cubic Bézier
+    /// stroke) into a verified RGBA8 PNG artifact and records its summary digest.
+    pub fn export_png_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<CreativeExportArtifact, CreativeError> {
+        let bg = COLOR_VIEWPORT_BG.to_be_bytes();
+        let accent = self.active_tool.accent_rgba().to_be_bytes();
+        let quads = self.active_bezier_quads(width, height);
+        let mut img = RgbaImage::rasterize_quads(width, height, bg, accent, &quads)?;
+        self.draw_export_origin_axes(&mut img);
+        let bytes = encode_png_rgba8(&img)?;
+        let header = verify_png_chunks(&bytes)?;
+        let blake3_hex = blake3_hex_lower(&bytes);
+        let short_hash = blake3_hex.get(..8).unwrap_or(blake3_hex.as_str());
+        let summary = format!(
+            "PNG {}x{} ({}B, {} chunks, #{short_hash})",
+            header.width,
+            header.height,
+            bytes.len(),
+            header.chunk_count
+        );
+        self.last_export_summary = Some(summary.clone());
+        Ok(CreativeExportArtifact {
+            kind: CreativeExportKind::Png,
+            bytes,
+            summary,
+            blake3_hex,
+        })
+    }
+
+    /// Emits a canonical XML-safe SVG document for the active studio cubic Bézier stroke shifted
+    /// by [`Self::canvas_offset`] and records its summary digest.
+    pub fn export_svg_document(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<CreativeExportArtifact, CreativeError> {
+        if width == 0 || height == 0 || width > MAX_RASTER_DIM || height > MAX_RASTER_DIM {
+            return Err(CreativeError::InvalidRasterDimensions {
+                width,
+                height,
+                max_dim: MAX_RASTER_DIM,
+            });
+        }
+        let quads = self.active_bezier_quads(width, height);
+        let stroke_hex = format!(
+            "#{:06x}",
+            (self.active_tool.accent_rgba() >> 8) & 0x00FF_FFFF
+        );
+        let svg = emit_svg_document_from_quads(width, height, &quads, &stroke_hex);
+        let bytes = svg.into_bytes();
+        let blake3_hex = blake3_hex_lower(&bytes);
+        let short_hash = blake3_hex.get(..8).unwrap_or(blake3_hex.as_str());
+        let summary = format!(
+            "SVG {}x{} ({} quads, {}B, #{short_hash})",
+            width,
+            height,
+            quads.len(),
+            bytes.len()
+        );
+        self.last_export_summary = Some(summary.clone());
+        Ok(CreativeExportArtifact {
+            kind: CreativeExportKind::Svg,
+            bytes,
+            summary,
+            blake3_hex,
+        })
+    }
+
+    /// Solves a parametric distance sketch anchored at `(0, 0)` shifted by
+    /// [`Self::canvas_offset`], emits an ASCII DXF R12 (`AC1009`) document with closed sketch
+    /// lines and an origin circle, and records its summary digest.
+    pub fn export_dxf_r12(&mut self) -> Result<CreativeExportArtifact, String> {
+        let (ox, oy) = self.canvas_offset;
+        if !ox.is_finite() || !oy.is_finite() {
+            return Err("invalid non-finite canvas offset for DXF export".to_owned());
+        }
+        let mut points = vec![
+            SketchPoint::fixed(ox, oy),
+            SketchPoint::new(ox + 24.0, oy + 7.0),
+            SketchPoint::new(ox + 36.0, oy + 33.0),
+        ];
+        let constraints = vec![
+            Constraint::new(
+                1,
+                ConstraintKind::Horizontal {
+                    a: PointId(0),
+                    b: PointId(1),
+                },
+            ),
+            Constraint::new(
+                2,
+                ConstraintKind::Distance {
+                    a: PointId(0),
+                    b: PointId(1),
+                    dist: 30.0,
+                },
+            ),
+            Constraint::new(
+                3,
+                ConstraintKind::Perpendicular {
+                    a1: PointId(0),
+                    a2: PointId(1),
+                    b1: PointId(1),
+                    b2: PointId(2),
+                },
+            ),
+            Constraint::new(
+                4,
+                ConstraintKind::Distance {
+                    a: PointId(1),
+                    b: PointId(2),
+                    dist: 40.0,
+                },
+            ),
+        ];
+        let report = solve_sketch(&mut points, &constraints, &SolveConfig::default());
+        if !report.converged {
+            return Err(format!(
+                "DXF sketch solve failed to converge (residual={:.3e})",
+                report.max_residual
+            ));
+        }
+        let mut entities =
+            sketch_points_to_closed_dxf_lines("SKETCH", &points).map_err(|e| e.to_string())?;
+        entities.push(DxfEntity::Circle {
+            layer: "ORIGIN".to_owned(),
+            cx: ox,
+            cy: oy,
+            radius: 5.0,
+        });
+        let dxf = emit_dxf_r12_document(&entities).map_err(|e| e.to_string())?;
+        let bytes = dxf.into_bytes();
+        let blake3_hex = blake3_hex_lower(&bytes);
+        let short_hash = blake3_hex.get(..8).unwrap_or(blake3_hex.as_str());
+        let summary = format!(
+            "DXF R12 ({} entities, {}B, #{short_hash})",
+            entities.len(),
+            bytes.len()
+        );
+        self.last_export_summary = Some(summary.clone());
+        Ok(CreativeExportArtifact {
+            kind: CreativeExportKind::Dxf,
+            bytes,
+            summary,
+            blake3_hex,
+        })
+    }
+
+    fn active_bezier_quads(&self, width: u32, height: u32) -> Vec<QuadBez> {
+        let cx = f64::from(width) * 0.5 + self.canvas_offset.0;
+        let cy = f64::from(height) * 0.5 + self.canvas_offset.1;
+        let span = f64::from(width.min(height)) * 0.3;
+        let cubic = CubicBez::new(
+            Point2::new(cx - span, cy),
+            Point2::new(cx - span * 0.4, cy - span),
+            Point2::new(cx + span * 0.4, cy + span),
+            Point2::new(cx + span, cy),
+        );
+        cubic_to_quadratics_bounded(cubic, 0.5)
+    }
+
+    fn draw_export_origin_axes(&self, img: &mut RgbaImage) {
+        let cx = (f64::from(img.width) * 0.5 + self.canvas_offset.0).round() as i32;
+        let cy = (f64::from(img.height) * 0.5 + self.canvas_offset.1).round() as i32;
+        let arm = i32::try_from(img.width.min(img.height) / 6).unwrap_or(24);
+        img.draw_line_bresenham(cx - arm, cy, cx + arm, cy, COLOR_GIZMO_X.to_be_bytes());
+        img.draw_line_bresenham(cx, cy - arm, cx, cy + arm, COLOR_GIZMO_Y.to_be_bytes());
+    }
+
     /// Establishes a `clean_epoch` save barrier at the current history cursor, preventing
     /// subsequent strokes from coalescing across the saved boundary.
     pub fn mark_clean(&mut self) {
@@ -617,6 +840,16 @@ impl CreativeViewportState {
             z_order + 2,
         ));
     }
+}
+
+fn blake3_hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = blake3_hash(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn creative_quad(
@@ -910,6 +1143,54 @@ mod tests {
         let peak = vp.meter_audio_frame_peak(&[0.15, -0.82, 0.44, f32::NAN, 0.31]);
         assert!((peak - 0.82).abs() < 1e-6);
         assert_eq!(vp.meter_audio_frame_peak(&[]), 0.0);
+        Ok(())
+    }
+
+    fn assert_png_svg_exports(vp: &mut CreativeViewportState) -> Result<(), CreativeError> {
+        let png = vp.export_png_rgba(64, 48)?;
+        assert_eq!(png.kind, CreativeExportKind::Png);
+        assert_eq!(png.blake3_hex.len(), 64);
+        assert!(png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(verify_png_chunks(&png.bytes).is_ok());
+        assert_eq!(vp.last_export_summary(), Some(png.summary.as_str()));
+
+        let svg = vp.export_svg_document(128, 96)?;
+        assert_eq!(svg.kind, CreativeExportKind::Svg);
+        assert_eq!(svg.blake3_hex.len(), 64);
+        let svg_text = String::from_utf8_lossy(&svg.bytes);
+        assert!(svg_text.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(svg_text.contains("</svg>"));
+        assert_eq!(vp.last_export_summary(), Some(svg.summary.as_str()));
+        assert!(vp.export_svg_document(0, 10).is_err());
+        Ok(())
+    }
+
+    fn assert_dxf_export(vp: &mut CreativeViewportState) {
+        let dxf = vp.export_dxf_r12();
+        assert!(dxf.is_ok());
+        if let Ok(art) = dxf {
+            assert_eq!(art.kind, CreativeExportKind::Dxf);
+            assert_eq!(art.blake3_hex.len(), 64);
+            let dxf_text = String::from_utf8_lossy(&art.bytes);
+            assert!(dxf_text.contains("AC1009"));
+            assert!(dxf_text.contains("LINE"));
+            assert!(dxf_text.contains("CIRCLE"));
+            assert!(dxf_text.ends_with("0\nEOF\n"));
+            assert_eq!(vp.last_export_summary(), Some(art.summary.as_str()));
+        }
+    }
+
+    #[test]
+    fn creative_exports_produce_verified_png_svg_and_dxf_artifacts() -> Result<(), CreativeError> {
+        let mut vp = CreativeViewportState::default();
+        assert_eq!(vp.last_export_summary(), None);
+        assert_eq!(CreativeExportKind::Png.as_str(), "png");
+        assert_eq!(CreativeExportKind::Svg.extension(), "svg");
+        assert_eq!(CreativeExportKind::Dxf.extension(), "dxf");
+
+        vp.apply_nudge(8.0, -4.0);
+        assert_png_svg_exports(&mut vp)?;
+        assert_dxf_export(&mut vp);
         Ok(())
     }
 }

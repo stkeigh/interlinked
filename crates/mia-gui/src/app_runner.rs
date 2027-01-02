@@ -6,6 +6,7 @@
 mod creative_overlay;
 mod interactions;
 pub mod overlays;
+mod vcs_diff_overlay;
 pub mod vcs_diff_panel;
 pub mod view_projection;
 
@@ -44,6 +45,7 @@ use crate::space_agent::{
     WorkSpecId,
 };
 use crate::space_command_centre::CommandCentreController;
+use crate::space_creative::{CreativeExportArtifact, CreativeExportKind};
 use crate::space_terminal::TerminalSession;
 use crate::space_vcs::{PreparedVcsFacts, VcsMsg};
 
@@ -102,8 +104,10 @@ pub struct WorkstationApp {
     pub vcs_unstaged: Vec<String>,
     pub vcs_staged: Vec<String>,
     pub vcs_commit_draft: String,
+    pub vcs_commit_draft_focused: bool,
     pub vcs_diff_panel: VcsDiffPanelState,
     pending_vcs_action: Option<PendingVcsAction>,
+    last_creative_export: Option<CreativeExportArtifact>,
     pub viewport_px: [u32; 2],
     pub scale_factor: f32,
     pub vcs_area: AreaId,
@@ -228,8 +232,10 @@ impl WorkstationApp {
             vcs_unstaged: Vec::new(),
             vcs_staged: Vec::new(),
             vcs_commit_draft: String::new(),
+            vcs_commit_draft_focused: false,
             vcs_diff_panel: VcsDiffPanelState::default(),
             pending_vcs_action: None,
+            last_creative_export: None,
             viewport_px,
             scale_factor: 1.0,
             vcs_area,
@@ -322,6 +328,9 @@ impl WorkstationApp {
         });
         self.status_banner = format!("Active Tab -> {}", tool_tab_title(target_space));
         self.creative_drag_anchor = None;
+        if target_space != SpaceKind::Vcs {
+            self.vcs_commit_draft_focused = false;
+        }
         self.overlay_dirty = true;
         self.force_full_damage = true;
     }
@@ -881,6 +890,8 @@ impl WorkstationApp {
             self.status_banner = "Quick-Ask HUD closed (0 WAL mutations)".to_owned();
             self.overlay_dirty = true;
             self.force_full_damage = true;
+        } else if self.vcs_commit_draft_focused {
+            self.focus_vcs_commit_draft(false);
         } else if self.splitter_drag.take().is_some() {
             self.status_banner = "Cancelled splitter drag".to_owned();
             self.overlay_dirty = true;
@@ -971,6 +982,12 @@ impl WorkstationApp {
             return;
         }
         if !self.show_quick_ask_hud
+            && self.focused_space() == SpaceKind::Vcs
+            && self.handle_vcs_key(code, modifiers.shift)
+        {
+            return;
+        }
+        if !self.show_quick_ask_hud
             && self.focused_space() == SpaceKind::Creative
             && self.handle_creative_key(code, modifiers.shift)
         {
@@ -994,6 +1011,15 @@ impl WorkstationApp {
             KeyCode::Down => self.nudge_creative(0.0, nudge_step),
             KeyCode::Char('[') => self.step_creative_frames(-frame_step),
             KeyCode::Char(']') => self.step_creative_frames(frame_step),
+            KeyCode::Char('p' | 'P') => {
+                let _ = self.trigger_creative_export(CreativeExportKind::Png);
+            }
+            KeyCode::Char('v' | 'V') => {
+                let _ = self.trigger_creative_export(CreativeExportKind::Svg);
+            }
+            KeyCode::Char('d' | 'D') => {
+                let _ = self.trigger_creative_export(CreativeExportKind::Dxf);
+            }
             KeyCode::Tab => {
                 let next_tool = self.shell.creative.cycle_tool();
                 self.shell.emit_notifier(Notifier {
@@ -1044,6 +1070,13 @@ impl WorkstationApp {
         if text.is_empty() {
             return;
         }
+        if !self.show_quick_ask_hud
+            && self.focused_space() == SpaceKind::Vcs
+            && self.vcs_commit_draft_focused
+        {
+            self.append_vcs_commit_draft_text(text);
+            return;
+        }
         self.overlay_ui.push_text_input(text);
 
         if self.show_quick_ask_hud || self.focused_space() == SpaceKind::Agent {
@@ -1070,6 +1103,13 @@ impl WorkstationApp {
     }
 
     fn on_backspace(&mut self) {
+        if !self.show_quick_ask_hud
+            && self.focused_space() == SpaceKind::Vcs
+            && self.vcs_commit_draft_focused
+        {
+            self.backspace_vcs_commit_draft();
+            return;
+        }
         self.overlay_ui.press_backspace();
 
         if self.show_quick_ask_hud || self.focused_space() == SpaceKind::Agent {
@@ -1096,6 +1136,13 @@ impl WorkstationApp {
     }
 
     fn on_enter(&mut self) {
+        if !self.show_quick_ask_hud
+            && self.focused_space() == SpaceKind::Vcs
+            && self.vcs_commit_draft_focused
+        {
+            let _ = self.submit_vcs_commit_draft();
+            return;
+        }
         self.overlay_ui.press_enter();
 
         if self.show_quick_ask_hud {
@@ -1376,6 +1423,9 @@ impl WorkstationApp {
             vcs_remote_branches: &self.vcs_remote_branches,
             vcs_unstaged: &self.vcs_unstaged,
             vcs_staged: &self.vcs_staged,
+            vcs_diff_panel: &self.vcs_diff_panel,
+            vcs_commit_draft: &self.vcs_commit_draft,
+            vcs_commit_draft_focused: self.vcs_commit_draft_focused,
             prompt_draft: &mut self.prompt_draft,
             focused_area: self.focused_area,
             show_quick_ask_hud: self.show_quick_ask_hud,
