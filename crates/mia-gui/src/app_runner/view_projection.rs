@@ -38,6 +38,10 @@ pub const ROUTE_COMMAND_PROMOTE_IDEA: &str = "command/promote_idea";
 pub const ROUTE_VCS_TOGGLE_STAGE: &str = "vcs/toggle_stage";
 /// Hardware-local-only route path queueing a VCS commit for currently staged files.
 pub const ROUTE_VCS_COMMIT_STAGED: &str = "vcs/commit_staged";
+/// Canonical declarative route path cycling to the next working-tree diff hunk.
+pub const ROUTE_VCS_NEXT_HUNK: &str = "vcs/next_hunk";
+/// Hardware-local-only route path updating the VCS commit message draft.
+pub const ROUTE_VCS_SET_COMMIT_DRAFT: &str = "vcs/set_commit_draft";
 /// Hardware-local-only route path toggling URSDP Live Share.
 pub const ROUTE_SHARE_TOGGLE: &str = "share/toggle";
 /// Hardware-local-only route path triggering the hardware `Esc` kill switch.
@@ -103,6 +107,9 @@ impl WorkstationApp {
                 },
                 ViewNode::Text { value: vcs_summary },
                 ViewNode::Text {
+                    value: self.vcs_diff_panel.summary_line(),
+                },
+                ViewNode::Text {
                     value: command_summary,
                 },
                 ViewNode::Text {
@@ -120,14 +127,14 @@ impl WorkstationApp {
     }
 
     /// Builds a declarative [`DispatchRouter<WorkstationApp>`] wired with
-    /// [`WorkstationApp::project_view_node`] and all 12 workstation routes.
+    /// [`WorkstationApp::project_view_node`] and all 14 workstation routes.
     ///
     /// - Collaborative routes (`tab/*`, `command/capture_idea`, `command/promote_idea`,
-    ///   `vcs/toggle_stage`) accept `HardwareLocal` or authorized `RemotePeer` principals
-    ///   carrying [`AgentGrantFlags::WRITE_FS`] and `autonomy_level >= 1`, and are blocked
-    ///   automatically when the router or hardware `Esc` kill switch is revoked.
-    /// - `vcs/commit_staged`, `share/toggle`, and `share/kill_esc` require `HardwareLocal`
-    ///   authority.
+    ///   `vcs/toggle_stage`, `vcs/next_hunk`) accept `HardwareLocal` or authorized `RemotePeer`
+    ///   principals carrying [`AgentGrantFlags::WRITE_FS`] and `autonomy_level >= 1`, and are
+    ///   blocked automatically when the router or hardware `Esc` kill switch is revoked.
+    /// - `vcs/commit_staged`, `vcs/set_commit_draft`, `share/toggle`, and `share/kill_esc`
+    ///   require `HardwareLocal` authority.
     #[must_use]
     pub fn build_live_dispatch_router() -> DispatchRouter<Self> {
         let mut router = DispatchRouter::new(Self::project_view_node);
@@ -160,6 +167,12 @@ impl WorkstationApp {
             hardware_only,
             handle_vcs_commit_staged,
         );
+        router.register(ROUTE_VCS_NEXT_HUNK, collab_policy, handle_vcs_next_hunk);
+        router.register(
+            ROUTE_VCS_SET_COMMIT_DRAFT,
+            hardware_only,
+            handle_vcs_set_commit_draft,
+        );
         router.register(ROUTE_SHARE_TOGGLE, hardware_only, handle_share_toggle);
         router.register(ROUTE_SHARE_KILL_ESC, hardware_only, handle_share_kill_esc);
         router
@@ -190,7 +203,7 @@ const fn share_badge_spec(app: &WorkstationApp) -> (&'static str, &'static str) 
 }
 
 fn build_action_buttons_container() -> ViewNode {
-    const ACTIONS: [(&str, &str); 12] = [
+    const ACTIONS: [(&str, &str); 13] = [
         ("1: Code", ROUTE_TAB_CODE),
         ("2: Drongo", ROUTE_TAB_DRONGO),
         ("3: Agent", ROUTE_TAB_AGENT),
@@ -203,6 +216,7 @@ fn build_action_buttons_container() -> ViewNode {
         ("Commit Staged", ROUTE_VCS_COMMIT_STAGED),
         ("Toggle Share", ROUTE_SHARE_TOGGLE),
         ("Kill Share (Esc)", ROUTE_SHARE_KILL_ESC),
+        ("Next Diff Hunk", ROUTE_VCS_NEXT_HUNK),
     ];
     let children = ACTIONS
         .iter()
@@ -369,6 +383,42 @@ fn handle_vcs_commit_staged(
     }
 }
 
+fn handle_vcs_next_hunk(app: &mut WorkstationApp, req: &RouteRequest) -> Result<String, String> {
+    guard_remote_not_revoked(app, req)?;
+    match app.cycle_vcs_diff_hunk(true) {
+        Some(idx) => Ok(format!(
+            "selected hunk {}/{}",
+            idx + 1,
+            app.vcs_diff_panel.hunks.len()
+        )),
+        None => Ok("no worktree diff hunks".to_owned()),
+    }
+}
+
+fn extract_commit_draft_payload(payload: &JsonValue) -> Option<&str> {
+    if let Some(s) = payload.as_str() {
+        return Some(s);
+    }
+    payload
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .or_else(|| payload.get("draft").and_then(JsonValue::as_str))
+}
+
+fn handle_vcs_set_commit_draft(
+    app: &mut WorkstationApp,
+    req: &RouteRequest,
+) -> Result<String, String> {
+    let Some(raw) = extract_commit_draft_payload(&req.payload) else {
+        return Err("missing commit draft string in payload".to_owned());
+    };
+    let sanitized = app.set_vcs_commit_draft(raw);
+    Ok(format!(
+        "updated vcs commit draft ({} bytes)",
+        sanitized.len()
+    ))
+}
+
 fn handle_share_toggle(app: &mut WorkstationApp, _req: &RouteRequest) -> Result<String, String> {
     let active = app.toggle_live_share();
     if active {
@@ -469,7 +519,7 @@ mod tests {
         let mut router = WorkstationApp::build_live_dispatch_router();
         let epoch = router.advance_focus_epoch();
 
-        assert_eq!(router.route_paths().len(), 12);
+        assert_eq!(router.route_paths().len(), 14);
         assert!(!app.is_pm_dirty());
 
         let remote = remote_principal(2, AgentGrantFlags::WRITE_FS);
@@ -708,5 +758,129 @@ mod tests {
                 message: "feat(vcs): hardware local commit".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn vcs_next_hunk_route_advances_selected_hunk_in_projected_view_for_remote_peer() {
+        use super::super::VcsDiffHunkPreview;
+
+        let mut app = WorkstationApp::new_tabbed([960, 540]);
+        app.set_vcs_diff_hunks(vec![
+            VcsDiffHunkPreview {
+                file_path: "src/first.rs".to_owned(),
+                old_start: 10,
+                new_start: 12,
+                added: 4,
+                removed: 1,
+                preview_lines: vec!["+let x = 1;".to_owned()],
+            },
+            VcsDiffHunkPreview {
+                file_path: "src/second.rs".to_owned(),
+                old_start: 30,
+                new_start: 33,
+                added: 2,
+                removed: 2,
+                preview_lines: vec!["-let y = 0;".to_owned(), "+let y = 2;".to_owned()],
+            },
+        ]);
+
+        let mut router = WorkstationApp::build_live_dispatch_router();
+        let epoch = router.advance_focus_epoch();
+        let initial_html = app.render_html_snapshot();
+        assert!(initial_html.contains("Diff: 2 hunks (+6/-3) [sel 1/2: src/first.rs @@ -10 +12]"));
+        assert!(initial_html.contains("Next Diff Hunk"));
+        assert!(initial_html.contains("data-il-route=\"vcs/next_hunk\""));
+        assert!(
+            app.render_tui_snapshot(96)
+                .contains("[BTN: Next Diff Hunk -> vcs/next_hunk]")
+        );
+
+        let remote = remote_principal(2, AgentGrantFlags::WRITE_FS);
+        let out = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_VCS_NEXT_HUNK.to_owned(),
+                principal: remote,
+                focus_epoch: epoch,
+                payload: JsonValue::Null,
+            },
+        );
+        assert_eq!(out.status, RouteStatus::Ok);
+        assert_eq!(app.vcs_diff_panel.selected_index, 1);
+
+        let projected_json = view_node_to_json(&out.view).to_compact_string();
+        assert!(
+            projected_json.contains("Diff: 2 hunks (+6/-3) [sel 2/2: src/second.rs @@ -30 +33]")
+        );
+    }
+
+    #[test]
+    fn vcs_set_commit_draft_route_rejects_remote_and_sanitizes_hardware_local() {
+        let mut app = WorkstationApp::new_tabbed([960, 540]);
+        let mut router = WorkstationApp::build_live_dispatch_router();
+        let epoch = router.advance_focus_epoch();
+
+        let remote = remote_principal(4, AgentGrantFlags::WRITE_FS);
+        let remote_out = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_VCS_SET_COMMIT_DRAFT.to_owned(),
+                principal: remote,
+                focus_epoch: epoch,
+                payload: JsonValue::Str("remote attempt".to_owned()),
+            },
+        );
+        assert!(matches!(remote_out.status, RouteStatus::DeniedPolicy(_)));
+        assert!(app.vcs_commit_draft.is_empty());
+
+        let local = local_principal(0, AgentGrantFlags::NONE);
+        let raw_str = format!("  feat(vcs):\x07\n\t{}  ", "€".repeat(100));
+        let str_out = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_VCS_SET_COMMIT_DRAFT.to_owned(),
+                principal: local,
+                focus_epoch: epoch,
+                payload: JsonValue::Str(raw_str),
+            },
+        );
+        assert_eq!(str_out.status, RouteStatus::Ok);
+        assert!(app.vcs_commit_draft.starts_with("feat(vcs):"));
+        assert!(!app.vcs_commit_draft.chars().any(char::is_control));
+        assert!(app.vcs_commit_draft.len() <= 256);
+
+        let mut msg_map = BTreeMap::new();
+        msg_map.insert(
+            "message".to_owned(),
+            JsonValue::Str("  fix(gui):\x1b trim\r\n  ".to_owned()),
+        );
+        let msg_out = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_VCS_SET_COMMIT_DRAFT.to_owned(),
+                principal: local,
+                focus_epoch: epoch,
+                payload: JsonValue::Object(msg_map),
+            },
+        );
+        assert_eq!(msg_out.status, RouteStatus::Ok);
+        assert_eq!(app.vcs_commit_draft, "fix(gui): trim");
+
+        let mut draft_map = BTreeMap::new();
+        draft_map.insert(
+            "draft".to_owned(),
+            JsonValue::Str("  chore: draft key\x00  ".to_owned()),
+        );
+        let draft_out = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_VCS_SET_COMMIT_DRAFT.to_owned(),
+                principal: local,
+                focus_epoch: epoch,
+                payload: JsonValue::Object(draft_map),
+            },
+        );
+        assert_eq!(draft_out.status, RouteStatus::Ok);
+        assert_eq!(app.vcs_commit_draft, "chore: draft key");
     }
 }

@@ -6,6 +6,7 @@
 mod creative_overlay;
 mod interactions;
 pub mod overlays;
+pub mod vcs_diff_panel;
 pub mod view_projection;
 
 use std::collections::BTreeMap;
@@ -26,6 +27,9 @@ use self::overlays::{
     EDITOR_NAV_MAX_FILES, OverlayBuildCtx, TOOL_TABS, build_overlay_tree,
     hit_test_editor_nav_file_index, hit_test_tool_tab, hit_test_vcs_nav_layer_index,
     sanitize_ascii_line, tool_tab_title,
+};
+pub use self::vcs_diff_panel::{
+    MAX_VCS_DIFF_HUNKS, MAX_VCS_DIFF_PREVIEW_LINES, VcsDiffHunkPreview, VcsDiffPanelState,
 };
 use crate::mv_bridge::WorkstationDispatchBridge;
 use crate::planar_mesh::{
@@ -98,6 +102,7 @@ pub struct WorkstationApp {
     pub vcs_unstaged: Vec<String>,
     pub vcs_staged: Vec<String>,
     pub vcs_commit_draft: String,
+    pub vcs_diff_panel: VcsDiffPanelState,
     pending_vcs_action: Option<PendingVcsAction>,
     pub viewport_px: [u32; 2],
     pub scale_factor: f32,
@@ -223,6 +228,7 @@ impl WorkstationApp {
             vcs_unstaged: Vec::new(),
             vcs_staged: Vec::new(),
             vcs_commit_draft: String::new(),
+            vcs_diff_panel: VcsDiffPanelState::default(),
             pending_vcs_action: None,
             viewport_px,
             scale_factor: 1.0,
@@ -292,6 +298,12 @@ impl WorkstationApp {
         if self.vcs_local_branches.is_empty() {
             self.vcs_local_branches.push(self.vcs_branch.clone());
         }
+        self.overlay_dirty = true;
+    }
+
+    /// Populates structured working-tree diff hunks for `2: Drongo` and marks the overlay dirty.
+    pub fn set_vcs_diff_hunks(&mut self, hunks: Vec<VcsDiffHunkPreview>) {
+        self.vcs_diff_panel.set_hunks(hunks);
         self.overlay_dirty = true;
     }
 

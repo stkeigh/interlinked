@@ -152,6 +152,56 @@ impl WorkstationApp {
         toggled
     }
 
+    /// Advances (`forward = true`) or rewinds (`forward = false`) the active diff hunk in
+    /// [`Self::vcs_diff_panel`], updates [`Self::status_banner`], emits [`NotifierMask::ND_VCS`],
+    /// and marks the overlay dirty.
+    pub fn cycle_vcs_diff_hunk(&mut self, forward: bool) -> Option<usize> {
+        let next_idx = if forward {
+            self.vcs_diff_panel.select_next()
+        } else {
+            self.vcs_diff_panel.select_prev()
+        };
+        if let Some(idx) = next_idx
+            && let Some(sel) = self.vcs_diff_panel.selected()
+        {
+            self.status_banner = format!(
+                "Diff hunk {}/{}: {} @@ -{} +{} (+{}/-{})",
+                idx + 1,
+                self.vcs_diff_panel.hunks.len(),
+                sel.file_path,
+                sel.old_start,
+                sel.new_start,
+                sel.added,
+                sel.removed
+            );
+        } else {
+            self.status_banner = "No worktree diff hunks".to_owned();
+        }
+        self.shell.emit_notifier(Notifier {
+            mask: NotifierMask::ND_VCS,
+            action: NotifierAction::PropertyMutated,
+            target: None,
+        });
+        self.overlay_dirty = true;
+        next_idx
+    }
+
+    /// Sanitizes and stores [`Self::vcs_commit_draft`] by stripping control characters,
+    /// trimming surrounding whitespace, and truncating cleanly at a UTF-8 char boundary
+    /// to at most `256` bytes.
+    pub fn set_vcs_commit_draft(&mut self, draft: &str) -> String {
+        let stripped: String = draft.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = stripped.trim();
+        let mut cut = trimmed.len().min(256);
+        while cut > 0 && !trimmed.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let sanitized = trimmed[..cut].to_owned();
+        self.vcs_commit_draft.clone_from(&sanitized);
+        self.overlay_dirty = true;
+        sanitized
+    }
+
     pub(super) fn try_handle_space_ctrl_chord(
         &mut self,
         code: KeyCode,

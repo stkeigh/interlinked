@@ -17,7 +17,10 @@ pub mod space_editor;
 pub mod space_terminal;
 pub mod space_vcs;
 
-pub use app_runner::{PendingVcsAction, SplitterDragState, WorkstationApp};
+pub use app_runner::{
+    MAX_VCS_DIFF_HUNKS, MAX_VCS_DIFF_PREVIEW_LINES, PendingVcsAction, SplitterDragState,
+    VcsDiffHunkPreview, VcsDiffPanelState, WorkstationApp,
+};
 pub use mv_bridge::WorkstationDispatchBridge;
 pub use operator::{
     DispatchTrace, EvalContext, InputEvent, KeyChord, KeyCode, KeyMods, LastOperationRecord,
