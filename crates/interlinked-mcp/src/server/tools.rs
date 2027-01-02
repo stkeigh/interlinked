@@ -1,4 +1,4 @@
-//! MCP Tools (`tools/list` & `tools/call` — 19 ambient + 7 deferred deterministic tools).
+//! MCP Tools (`tools/list` & `tools/call` — 19 ambient + 8 deferred deterministic tools).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -25,6 +25,7 @@ use crate::drongo_tools::{
 use crate::{distill, doctor, map, scan, verify};
 
 use super::diff_oracle::{ToolCallError, tool_check_diff};
+use super::digest_tool::handle_repo_digest;
 use super::framing::{pack_description_from_item, rpc_error, rpc_ok};
 use super::knowledge::tool_knowledge;
 use super::plan_tool::tool_plan_task;
@@ -388,6 +389,13 @@ pub(super) fn build_deferred_tools() -> Vec<JsonValue> {
             true,
             false,
         ),
+        deferred_tool_spec_annotated(
+            "interlinked_repo_digest",
+            "Build a token-budgeted, secret-redacted repository learning digest with synthesized module SKILL.md cards and token savings from repo_knowledge.json or a bounded repo-map fallback.",
+            repo_digest_schema(),
+            true,
+            false,
+        ),
     ]
 }
 
@@ -474,6 +482,10 @@ pub(super) fn handle_tools_call(
         "interlinked_knowledge" => tool_knowledge(repo_root, args),
         "interlinked_provision_skills" => tool_provision_skills(repo_root, args),
         "interlinked_plan_task" => tool_plan_task(repo_root, args),
+        "interlinked_repo_digest" => {
+            let empty = JsonValue::object();
+            handle_repo_digest(args.unwrap_or(&empty), repo_root).map_err(ToolCallError::Execution)
+        }
         _ => return rpc_error(req_id, -32602, &format!("Unknown tool: {name}")),
     };
 
@@ -1453,6 +1465,34 @@ fn plan_task_schema() -> JsonValue {
     JsonValue::Object(schema)
 }
 
+fn repo_digest_schema() -> JsonValue {
+    object_schema(
+        &[
+            (
+                "query",
+                "string",
+                "Optional focus query used to prioritize active repository facts.",
+            ),
+            (
+                "max_tokens",
+                "integer",
+                "Maximum BPE token budget (default 800, clamped 64..=4096).",
+            ),
+            (
+                "max_skills",
+                "integer",
+                "Maximum synthesized module skill cards (default 3, clamped 0..=8).",
+            ),
+            (
+                "off_root",
+                "boolean",
+                "Prefer off-root workspace data directory for repo_knowledge.json (default false).",
+            ),
+        ],
+        &[],
+    )
+}
+
 fn map_drongo_tool_err(err: DrongoToolError) -> ToolCallError {
     match err {
         DrongoToolError::InvalidParams(msg) => ToolCallError::InvalidParams(msg),
@@ -1493,7 +1533,7 @@ mod tests {
     use super::*;
 
     const EXPECTED_TOOL_COUNT: usize = 19;
-    const EXPECTED_DEFERRED_TOOL_COUNT: usize = 7;
+    const EXPECTED_DEFERRED_TOOL_COUNT: usize = 8;
     const MCP_CATALOG_AMBIENT_TOKEN_CEILING: usize = 3_000;
     const MCP_PER_TOOL_DESCRIPTION_CEILING: usize = 180;
 
@@ -1547,6 +1587,7 @@ mod tests {
         check_tool_annotations(&deferred, "interlinked_knowledge", true, false);
         check_tool_annotations(&deferred, "interlinked_provision_skills", true, false);
         check_tool_annotations(&deferred, "interlinked_plan_task", true, false);
+        check_tool_annotations(&deferred, "interlinked_repo_digest", true, false);
     }
 
     fn check_tool_annotations(

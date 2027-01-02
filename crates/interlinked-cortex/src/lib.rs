@@ -11,6 +11,7 @@ pub mod connascence;
 pub mod coordinator;
 pub mod dream_consolidation;
 pub mod harness_planner;
+pub mod learning_digest;
 pub mod live_sec_analyzer;
 pub mod primitives_dag;
 pub mod quotient;
@@ -57,6 +58,10 @@ pub use dream_consolidation::{
 };
 pub use harness_planner::{
     HarnessTaskPlan, RiskSurface, TaskTier, VerificationGate, build_harness_plan,
+};
+pub use learning_digest::{
+    DigestTokenSavings, ESTIMATED_RAW_TOKENS_PER_SOURCE_FILE, MIN_DIGEST_MAX_TOKENS,
+    RepoLearningDigest, SynthesizedRepoSkill, build_repo_learning_digest,
 };
 pub use live_sec_analyzer::{SecDiagnostic, SecSeverity, TaintSourceKind, analyze_live_edit};
 pub use primitives_dag::{
