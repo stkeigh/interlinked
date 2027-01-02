@@ -11,6 +11,7 @@
 //!   privacy-hardened `ImeResetBarrier` / `ImeQuerySnapshot` / `ImeEvent`.
 //! - [`router`]: Declarative non-OOP `DispatchRouter<M>` and deterministic HTML/TUI/JSON
 //!   `ViewNode` projections.
+//! - [`sse_stream`]: Bounded FIFO SSE event ring, wire framing, and sanitized chat fan-out.
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +21,7 @@ pub mod policy_gate;
 pub mod reducer;
 pub mod router;
 pub mod shortcuts_ime;
+pub mod sse_stream;
 
 pub use intent::{EffectEnvelope, IngressCodec, InputOrigin, Intent, Principal};
 pub use mailbox::{
@@ -42,6 +44,10 @@ pub use router::{
 pub use shortcuts_ime::{
     ImeEvent, ImeQuerySnapshot, ImeResetBarrier, KeyChord, Modifiers, ShortcutBinding,
     ShortcutMatch, ShortcutResolver, ShortcutScope,
+};
+pub use sse_stream::{
+    MAX_CHAT_SENDER_BYTES, MAX_CHAT_TEXT_BYTES, MAX_SSE_RING_EVENTS, SseChatMessage, SseEventKind,
+    SseEventRecord, SseEventRing, sanitize_chat_field,
 };
 
 /// Returns the canonical crate identifier.
