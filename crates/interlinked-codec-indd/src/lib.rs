@@ -7,6 +7,7 @@ use std::fmt;
 pub mod container;
 pub mod header;
 pub mod idml_roundtrip;
+pub mod idml_spreads;
 pub mod idml_xml;
 
 pub use container::{
@@ -21,6 +22,12 @@ pub use idml_roundtrip::{
     MAX_IDML_ENTRY_BYTES, MAX_IDML_PARAGRAPHS_PER_STORY, MAX_IDML_STORIES, ParsedIdmlDesignmap,
     ParsedIdmlPackage, ParsedIdmlStory, parse_idml_designmap, parse_idml_package_manifest,
     parse_idml_story_xml, roundtrip_idml_package, unescape_xml,
+};
+pub use idml_spreads::{
+    FullIdmlRoundtripReport, IDML_STYLES_PATH, IdmlPageGeom, IdmlSpreadSpec, IdmlStyleSpec,
+    IdmlTextFrame, MAX_IDML_FRAMES_PER_SPREAD, MAX_IDML_PAGES_PER_SPREAD, MAX_IDML_SPREADS,
+    MAX_IDML_STYLES, ParsedIdmlSpread, emit_full_idml_package, emit_idml_spread_xml,
+    emit_idml_styles_xml, parse_idml_spread_xml, parse_idml_styles_xml, verify_full_idml_roundtrip,
 };
 pub use idml_xml::{
     IDML_CLEAN_MIMETYPE, emit_idml_container_xml, emit_idml_designmap, emit_idml_package_manifest,

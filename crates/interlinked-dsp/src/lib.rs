@@ -5,19 +5,30 @@
 //!   stall failover and click-free [`GainRamp`].
 //! - [`synth_filter`]: Zero-dependency [`PolyBlepOsc`], Cytomic [`TptSvf`], RBJ [`Biquad`],
 //!   iterative Cooley-Tukey [`fft_radix2_in_place`], and BS.1770 [`LoudnessMeter`].
+//! - [`wav_io`]: Pure-Rust RIFF WAVE (`PCM16` and `IEEE_FLOAT` 32-bit) encoder and fail-closed
+//!   decoder.
+//! - [`mixer`]: Deterministic multi-track stereo mixer with rational soft limiting and BS.1770
+//!   telemetry.
 
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod mixer;
 pub mod ring;
 pub mod synth_filter;
+pub mod wav_io;
 
 pub use clock::{
     AUDIO_STALL_FAILOVER_MS, ClockSource, DEFAULT_GAIN_RAMP_SAMPLES, GainRamp, PlaybackClock,
 };
+pub use mixer::{MixReport, MixTrack, mix_tracks_stereo, soft_limit_sample};
 pub use ring::AudioRing;
 pub use synth_filter::{
     Biquad, DspError, LoudnessMeter, PolyBlepOsc, TptSvf, WaveShape, fft_radix2_in_place,
+};
+pub use wav_io::{
+    MAX_WAV_CHANNELS, MAX_WAV_FRAMES, WavBuffer, WavFormat, decode_wav_bytes, encode_wav_f32,
+    encode_wav_pcm16,
 };
 
 /// Returns the canonical crate identifier.
@@ -278,6 +289,286 @@ mod tests {
         assert!(matches!(
             LoudnessMeter::new(1_000.0),
             Err(DspError::InvalidSampleRate(_))
+        ));
+        Ok(())
+    }
+
+    fn render_osc(
+        sr: f32,
+        freq: f32,
+        shape: WaveShape,
+        frames: usize,
+    ) -> Result<Vec<f32>, DspError> {
+        let mut osc = PolyBlepOsc::new(sr, freq, shape)?;
+        let mut out = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            out.push(osc.next_sample());
+        }
+        Ok(out)
+    }
+
+    fn inject_unknown_chunk(wav: &[u8], id: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>, DspError> {
+        let pad = payload.len() & 1;
+        let extra = 8 + payload.len() + pad;
+        let mut out = Vec::with_capacity(wav.len() + extra);
+        out.extend_from_slice(&wav[..4]);
+        let old_riff = u32::from_le_bytes(
+            wav[4..8]
+                .try_into()
+                .map_err(|_| DspError::InvalidWavHeader("test riff size"))?,
+        );
+        out.extend_from_slice(&(old_riff + extra as u32).to_le_bytes());
+        out.extend_from_slice(&wav[8..36]);
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if pad == 1 {
+            out.push(0);
+        }
+        out.extend_from_slice(&wav[36..]);
+        Ok(out)
+    }
+
+    #[test]
+    fn wav_pcm16_and_f32_round_trip_mono_and_stereo() -> Result<(), DspError> {
+        let mono = WavBuffer {
+            format: WavFormat::Pcm16,
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![-1.0, -0.5, 0.0, 0.5, 1.0],
+        };
+        let pcm_mono_bytes = encode_wav_pcm16(&mono)?;
+        let pcm_mono_dec = decode_wav_bytes(&pcm_mono_bytes)?;
+        assert_eq!(pcm_mono_dec.format, WavFormat::Pcm16);
+        assert_eq!(pcm_mono_dec.sample_rate, 48_000);
+        assert_eq!(pcm_mono_dec.channels, 1);
+        for (&a, &b) in mono.samples.iter().zip(pcm_mono_dec.samples.iter()) {
+            assert!((a - b).abs() < 1e-4, "expected {a}, got {b}");
+        }
+
+        let stereo = WavBuffer {
+            format: WavFormat::Float32,
+            sample_rate: 44_100,
+            channels: 2,
+            samples: vec![-0.75, 0.25, 0.0, 0.99, -0.125, 0.625],
+        };
+        let pcm_stereo = decode_wav_bytes(&encode_wav_pcm16(&stereo)?)?;
+        assert_eq!(pcm_stereo.channels, 2);
+        assert_eq!(pcm_stereo.format, WavFormat::Pcm16);
+        for (&a, &b) in stereo.samples.iter().zip(pcm_stereo.samples.iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
+
+        let f32_bytes = encode_wav_f32(&stereo)?;
+        let f32_dec = decode_wav_bytes(&f32_bytes)?;
+        assert_eq!(f32_dec, stereo);
+
+        // Odd-length unknown chunk with RIFF pad byte must be skipped cleanly.
+        let with_junk = inject_unknown_chunk(&f32_bytes, b"JUNK", b"abc")?;
+        let dec_junk = decode_wav_bytes(&with_junk)?;
+        assert_eq!(dec_junk, stereo);
+        Ok(())
+    }
+
+    #[test]
+    fn wav_rejects_malformed_headers_and_bad_formats() -> Result<(), DspError> {
+        let valid = encode_wav_pcm16(&WavBuffer {
+            format: WavFormat::Pcm16,
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.0, 0.25],
+        })?;
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0..4].copy_from_slice(b"RIFX");
+        assert!(matches!(
+            decode_wav_bytes(&bad_magic),
+            Err(DspError::InvalidWavHeader(_))
+        ));
+
+        assert!(matches!(
+            decode_wav_bytes(&valid[..10]),
+            Err(DspError::InvalidWavHeader(_))
+        ));
+        assert!(matches!(
+            decode_wav_bytes(&valid[..valid.len() - 1]),
+            Err(DspError::InvalidWavHeader(_))
+        ));
+
+        let mut trailing = valid.clone();
+        trailing.push(0xAA);
+        assert!(matches!(
+            decode_wav_bytes(&trailing),
+            Err(DspError::InvalidWavHeader(_))
+        ));
+
+        // Change PCM bit depth from 16 to 24 (unsupported).
+        let mut bad_bits = valid.clone();
+        bad_bits[34..36].copy_from_slice(&24u16.to_le_bytes());
+        assert_eq!(
+            decode_wav_bytes(&bad_bits),
+            Err(DspError::UnsupportedWavFormat {
+                audio_format: 1,
+                bits_per_sample: 24,
+            })
+        );
+
+        // Overflowing unknown chunk size must fail closed without panic.
+        let mut huge_chunk = valid;
+        let riff_len = (huge_chunk.len() as u32) - 8 + 8;
+        huge_chunk[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        huge_chunk.extend_from_slice(b"LIST");
+        huge_chunk.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_wav_bytes(&huge_chunk),
+            Err(DspError::InvalidWavHeader(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn wav_rejects_limits_alignment_and_non_finite_samples() -> Result<(), DspError> {
+        let too_many_ch = WavBuffer {
+            format: WavFormat::Float32,
+            sample_rate: 48_000,
+            channels: MAX_WAV_CHANNELS + 1,
+            samples: Vec::new(),
+        };
+        assert_eq!(
+            encode_wav_f32(&too_many_ch),
+            Err(DspError::InvalidChannelCount(MAX_WAV_CHANNELS + 1))
+        );
+
+        let too_many_frames = WavBuffer {
+            format: WavFormat::Pcm16,
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.0; MAX_WAV_FRAMES + 1],
+        };
+        assert_eq!(
+            encode_wav_pcm16(&too_many_frames),
+            Err(DspError::FrameLimitExceeded(MAX_WAV_FRAMES + 1))
+        );
+
+        let unaligned = WavBuffer {
+            format: WavFormat::Pcm16,
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.0, 0.1, 0.2],
+        };
+        assert_eq!(
+            encode_wav_pcm16(&unaligned),
+            Err(DspError::UnalignedSampleBuffer {
+                samples: 3,
+                channels: 2,
+            })
+        );
+
+        let nan_buf = WavBuffer {
+            format: WavFormat::Float32,
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.0, f32::NAN],
+        };
+        assert!(matches!(
+            encode_wav_f32(&nan_buf),
+            Err(DspError::NonFiniteAudioValue(_))
+        ));
+
+        // Corrupt a valid F32 WAV payload with +inf to verify decode fails closed.
+        let mut f32_bytes = encode_wav_f32(&WavBuffer {
+            format: WavFormat::Float32,
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.25],
+        })?;
+        f32_bytes[44..48].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(matches!(
+            decode_wav_bytes(&f32_bytes),
+            Err(DspError::NonFiniteAudioValue(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn mixer_soft_limiter_bounds_and_passthrough() {
+        assert_eq!(soft_limit_sample(0.0), (0.0, false));
+        assert_eq!(soft_limit_sample(0.75), (0.75, false));
+        assert_eq!(soft_limit_sample(-0.8), (-0.8, false));
+
+        let (pos, hit_pos) = soft_limit_sample(2.5);
+        let (neg, hit_neg) = soft_limit_sample(-100.0);
+        assert!(hit_pos && pos > 0.8 && pos <= 1.0);
+        assert!(hit_neg && (-1.0..-0.8).contains(&neg));
+        assert_eq!(soft_limit_sample(f32::INFINITY), (1.0, true));
+        assert_eq!(soft_limit_sample(f32::NEG_INFINITY), (-1.0, true));
+        assert_eq!(soft_limit_sample(f32::NAN), (0.0, true));
+    }
+
+    #[test]
+    fn mixer_poly_blep_chord_soft_limit_and_loudness() -> Result<(), DspError> {
+        let sr = 48_000u32;
+        let frames = 24_000usize; // 500 ms covers the 400 ms BS.1770 window.
+        let tracks = vec![
+            MixTrack {
+                name: "root_c4".to_string(),
+                samples: render_osc(sr as f32, 261.63, WaveShape::Saw, frames)?,
+                gain: 0.7,
+                pan: -0.6,
+            },
+            MixTrack {
+                name: "third_e4".to_string(),
+                samples: render_osc(sr as f32, 329.63, WaveShape::Square, frames)?,
+                gain: 0.7,
+                pan: 0.0,
+            },
+            MixTrack {
+                name: "fifth_g4".to_string(),
+                samples: render_osc(sr as f32, 392.00, WaveShape::Sine, frames)?,
+                gain: 0.7,
+                pan: 0.6,
+            },
+        ];
+
+        let report = mix_tracks_stereo(&tracks, sr)?;
+        assert_eq!(report.frame_count, frames);
+        assert_eq!(report.sample_rate, sr);
+        assert_eq!(report.interleaved_stereo.len(), frames * 2);
+        assert!(report.peak_abs <= 1.0);
+        assert!(report.clipped_samples_softened > 0);
+        assert!(report.rms > 0.2 && report.rms < 1.0);
+        assert!(report.loudness_lufs.is_finite());
+        assert!(report.loudness_lufs > -15.0 && report.loudness_lufs < 5.0);
+        for &s in &report.interleaved_stereo {
+            assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+        }
+
+        // Validation errors and empty mix.
+        let empty = mix_tracks_stereo(&[], sr)?;
+        assert_eq!(empty.frame_count, 0);
+        assert_eq!(empty.rms, 0.0);
+        assert!(empty.loudness_lufs.is_infinite());
+
+        let bad_pan = [MixTrack {
+            name: "bad".to_string(),
+            samples: vec![0.1],
+            gain: 1.0,
+            pan: 1.5,
+        }];
+        assert_eq!(
+            mix_tracks_stereo(&bad_pan, sr),
+            Err(DspError::InvalidPan(1.5))
+        );
+
+        let bad_gain = [MixTrack {
+            name: "bad".to_string(),
+            samples: vec![0.1],
+            gain: f32::NAN,
+            pan: 0.0,
+        }];
+        assert!(matches!(
+            mix_tracks_stereo(&bad_gain, sr),
+            Err(DspError::NonFiniteAudioValue(_))
         ));
         Ok(())
     }

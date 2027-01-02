@@ -9,13 +9,17 @@
 //!   bridge), polygon winding numbers, and miter-limited polyline offsetting.
 //! - [`svg_emit`]: Bounded SVG path parser, Slug quadratic flattener, and XML-safe SVG emitter.
 //! - [`raster_export`]: Software RGBA8 rasterizer, Netpbm PPM (`P6`), and pure-Rust PNG encoder/verifier.
+//! - [`png_decode`]: Strict fail-closed RGBA8 PNG decoder (stored-block RFC 1950/1951 + 5 scanline filters).
+//! - [`palette_gen`]: Perceptual OKLCH color harmony generator and WCAG 2.1 contrast calculator.
 
 #![forbid(unsafe_code)]
 
 pub mod bezier_path;
 pub mod color_cms;
+pub mod palette_gen;
 pub mod pdf_cos;
 pub mod pdf_multipage;
+pub mod png_decode;
 pub mod raster_export;
 pub mod svg_emit;
 
@@ -29,6 +33,9 @@ pub use color_cms::{
     CmykF32, ColorSpace, IccHeader, OkLch, RgbF32, cmyk_to_srgb_bpc, linear_srgb_to_oklch,
     linear_to_srgb, oklch_to_linear_srgb, srgb_to_linear, srgb_to_linear_rec2020,
 };
+pub use palette_gen::{
+    HarmonyScheme, PaletteSwatch, generate_oklch_harmony, wcag_contrast_ratio_srgb,
+};
 pub use pdf_cos::{
     CosDoc, CosObj, PdfGlyphSpan, RedactionBox, append_incremental_update,
     redact_and_verify_fail_closed, verify_no_redaction_residue,
@@ -37,6 +44,7 @@ pub use pdf_multipage::{
     MAX_PDF_LINES_PER_PAGE, MAX_PDF_PAGES, MAX_PDF_PARSE_BYTES, ParsedMultipagePdf, PdfPageParsed,
     PdfPageSpec, build_multipage_pdf_cos, parse_multipage_pdf_cos,
 };
+pub use png_decode::decode_png_rgba8;
 pub use raster_export::{
     MAX_RASTER_DIM, PNG_SIGNATURE, PngHeaderSummary, RgbaImage, adler32_rfc1950, crc32_ieee,
     encode_png_rgba8, encode_ppm_p6, verify_png_chunks,

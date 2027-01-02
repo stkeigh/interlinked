@@ -353,7 +353,7 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
-fn encode_zlib_stored(raw: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_zlib_stored(raw: &[u8]) -> Vec<u8> {
     let block_count = if raw.is_empty() {
         1
     } else {
@@ -385,7 +385,7 @@ fn encode_zlib_stored(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn append_png_chunk(
+pub(crate) fn append_png_chunk(
     out: &mut Vec<u8>,
     chunk_type: [u8; 4],
     data: &[u8],
@@ -401,7 +401,10 @@ fn append_png_chunk(
     Ok(())
 }
 
-fn read_verified_chunk(bytes: &[u8], pos: usize) -> Result<([u8; 4], &[u8], usize), CreativeError> {
+pub(crate) fn read_verified_chunk(
+    bytes: &[u8],
+    pos: usize,
+) -> Result<([u8; 4], &[u8], usize), CreativeError> {
     let header_end = pos
         .checked_add(8)
         .ok_or_else(|| CreativeError::InvalidPng("chunk header offset overflow".to_string()))?;

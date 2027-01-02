@@ -9,7 +9,7 @@ use crate::container::InddDocument;
 /// Clean-room media type for Interlinked IDML packages.
 pub const IDML_CLEAN_MIMETYPE: &str = "application/vnd.interlinked.idml-package";
 
-const IDML_PACKAGING_NS: &str = "urn:interlinked:idml:packaging:1.0";
+pub(crate) const IDML_PACKAGING_NS: &str = "urn:interlinked:idml:packaging:1.0";
 
 /// Escapes XML 1.0 text and attribute characters (`&`, `<`, `>`, `"`, `'`).
 pub fn escape_xml(input: &str) -> String {

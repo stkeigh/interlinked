@@ -5,11 +5,13 @@
 //! - [`tile_surface`]: Sparse copy-on-write raster tile surface backed by `drongo_cas::ObjectId`
 //!   (`BLAKE3`) with native `F16` support and uniform solid-tile interning.
 //! - [`dxf_export`]: Bounded, injection-safe ASCII DXF R12 (`AC1009`) exporter.
+//! - [`dxf_import`]: Fail-closed ASCII DXF R12 (`AC1009`) parser and round-trip verifier.
 
 #![forbid(unsafe_code)]
 
 pub mod constraints;
 pub mod dxf_export;
+pub mod dxf_import;
 mod linalg;
 pub mod tile_surface;
 
@@ -20,6 +22,10 @@ pub use constraints::{
 pub use dxf_export::{
     DxfEntity, DxfError, MAX_DXF_ENTITIES, emit_dxf_r12_document,
     sketch_points_to_closed_dxf_lines, validate_dxf_layer,
+};
+pub use dxf_import::{
+    MAX_DXF_PARSE_BYTES, ParsedDxfDocument, dxf_lines_to_sketch_points, parse_dxf_r12_document,
+    roundtrip_dxf_r12,
 };
 pub use tile_surface::{
     CasTileSurface, SampleType, TileBlobStore, TileCoord, TileError, TileInterner, TileSize,
