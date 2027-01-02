@@ -6,6 +6,7 @@ use std::fmt;
 
 pub mod container;
 pub mod header;
+pub mod idml_roundtrip;
 pub mod idml_xml;
 
 pub use container::{
@@ -15,6 +16,11 @@ pub use container::{
 pub use header::{
     DUAL_MASTER_BYTES, INDD_DOCUMENT_MAGIC, INDD_GUID, InddEndian, InddMasterHeader,
     MASTER_PAGE_BYTES, encode_master_page, parse_master_page, select_active_master_page,
+};
+pub use idml_roundtrip::{
+    MAX_IDML_ENTRY_BYTES, MAX_IDML_PARAGRAPHS_PER_STORY, MAX_IDML_STORIES, ParsedIdmlDesignmap,
+    ParsedIdmlPackage, ParsedIdmlStory, parse_idml_designmap, parse_idml_package_manifest,
+    parse_idml_story_xml, roundtrip_idml_package, unescape_xml,
 };
 pub use idml_xml::{
     IDML_CLEAN_MIMETYPE, emit_idml_container_xml, emit_idml_designmap, emit_idml_package_manifest,
@@ -65,6 +71,8 @@ pub enum InddError {
     InvalidTrailingBytes { offset: usize },
     /// Synthetic container construction overflowed integer or length bounds.
     SyntheticSizeOverflow,
+    /// An IDML XML document or package manifest failed fail-closed validation.
+    InvalidIdml(String),
 }
 
 impl fmt::Display for InddError {
@@ -127,6 +135,9 @@ impl fmt::Display for InddError {
             }
             Self::SyntheticSizeOverflow => {
                 write!(f, "synthetic INDD container size overflowed bounds")
+            }
+            Self::InvalidIdml(reason) => {
+                write!(f, "invalid IDML package: {reason}")
             }
         }
     }

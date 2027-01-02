@@ -4,6 +4,7 @@
 //!   Adobe Black Point Compensation, and ICC v2/v4 header parsing.
 //! - [`pdf_cos`]: PDF COS object serializer, signature-safe incremental updates, and
 //!   fail-closed redaction with `BLAKE3` proof digest.
+//! - [`pdf_multipage`]: Multi-page PDF 1.7 COS builder, fail-closed parser, and round-trip.
 //! - [`bezier_path`]: Bounded cubic-to-quadratic de Casteljau subdivision (`mia-ui` Slug
 //!   bridge), polygon winding numbers, and miter-limited polyline offsetting.
 //! - [`svg_emit`]: Bounded SVG path parser, Slug quadratic flattener, and XML-safe SVG emitter.
@@ -14,6 +15,7 @@
 pub mod bezier_path;
 pub mod color_cms;
 pub mod pdf_cos;
+pub mod pdf_multipage;
 pub mod raster_export;
 pub mod svg_emit;
 
@@ -30,6 +32,10 @@ pub use color_cms::{
 pub use pdf_cos::{
     CosDoc, CosObj, PdfGlyphSpan, RedactionBox, append_incremental_update,
     redact_and_verify_fail_closed, verify_no_redaction_residue,
+};
+pub use pdf_multipage::{
+    MAX_PDF_LINES_PER_PAGE, MAX_PDF_PAGES, MAX_PDF_PARSE_BYTES, ParsedMultipagePdf, PdfPageParsed,
+    PdfPageSpec, build_multipage_pdf_cos, parse_multipage_pdf_cos,
 };
 pub use raster_export::{
     MAX_RASTER_DIM, PNG_SIGNATURE, PngHeaderSummary, RgbaImage, adler32_rfc1950, crc32_ieee,
@@ -74,6 +80,7 @@ pub enum CreativeError {
         max_dim: u32,
     },
     InvalidPng(String),
+    InvalidPdf(String),
 }
 
 impl fmt::Display for CreativeError {
@@ -121,6 +128,9 @@ impl fmt::Display for CreativeError {
             }
             Self::InvalidPng(reason) => {
                 write!(f, "Invalid PNG data: {reason}")
+            }
+            Self::InvalidPdf(reason) => {
+                write!(f, "Invalid PDF data: {reason}")
             }
         }
     }
