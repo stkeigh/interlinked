@@ -2,12 +2,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dag_query;
 pub mod lanes;
 pub mod layers;
 pub mod oplog;
 pub mod topology;
 pub mod unbraid;
 
+pub use dag_query::{
+    BranchDivergence, LayerPreviewSummary, MAX_DAG_WALK_NODES, ancestors_bounded,
+    compute_branch_divergence, find_merge_base, preview_layer_composition, rev_walk_bounded,
+};
 pub use lanes::{CHECKPOINT_STRIDE, HOLE_TARGET, LaneCheckpoints, RowLaneSlice};
 pub use layers::{
     ContractDriftWarning, LayerTrack, MergeOutcome, SuperpositionFork, SymbolDelta, compose_layers,

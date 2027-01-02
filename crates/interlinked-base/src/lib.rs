@@ -10,6 +10,7 @@ pub mod display_pipeline;
 pub mod fuzzy;
 pub mod projection;
 pub mod sum_tree;
+pub mod symbol_index;
 pub mod text_cord;
 
 pub use causal_buffer::{
@@ -35,6 +36,7 @@ pub use sum_tree::{
     Cursor, Dimension, FilterCursor, MAX_CHILDREN, SeekBias, SeekResult, SumTree, SumTreeIter,
     Summary, TREE_BASE, TreeItem,
 };
+pub use symbol_index::{IndexedSymbol, MAX_INDEXED_FILES, MultiBufferSymbolIndex, SymbolSearchHit};
 pub use text_cord::{
     GridPoint, MAX_CHUNK_BYTES, MIN_CHUNK_BYTES, TextChunk, TextCord, TextMeasure,
 };

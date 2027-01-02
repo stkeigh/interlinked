@@ -435,6 +435,18 @@ impl FocusGraphSlab {
         self.set_focus(Some(next));
         Some(next)
     }
+
+    /// Read-only slice of focusable widget records registered for the current frame.
+    #[must_use]
+    pub fn entries(&self) -> &[FocusNode] {
+        &self.nodes
+    }
+
+    /// Returns the active modal focus-trap scope identifier, if any.
+    #[must_use]
+    pub const fn modal_trap_scope(&self) -> Option<u32> {
+        self.modal_trap_scope
+    }
 }
 
 /// Semantic assistive role stored in [`A11ySlab`].

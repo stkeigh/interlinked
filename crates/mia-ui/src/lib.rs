@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod a11y_audit;
 pub mod bounds_slug;
 pub mod builder;
 pub mod engine;
@@ -16,6 +17,10 @@ pub mod soa_types;
 pub mod tier_c_damage;
 pub mod virtual_track;
 
+pub use a11y_audit::{
+    A11yAuditReport, A11yIssue, A11yIssueKind, MAX_A11Y_OVERLAP_CHECKS, audit_ui_accessibility,
+    format_focus_announcement,
+};
 pub use bounds_slug::{
     BoundsTree, QuadCurve, SLUG_TILE_SIZE, SlugPathTile, SlugScene, eval_quadratic_winding,
     monotonize_quad_curve, pack_kind_tex_flags, split_pso_batches, unpack_kind_tex_flags,
