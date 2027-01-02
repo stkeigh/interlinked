@@ -46,8 +46,9 @@ pub use shortcuts_ime::{
     ShortcutMatch, ShortcutResolver, ShortcutScope,
 };
 pub use sse_stream::{
-    MAX_CHAT_SENDER_BYTES, MAX_CHAT_TEXT_BYTES, MAX_SSE_RING_EVENTS, SseChatMessage, SseEventKind,
-    SseEventRecord, SseEventRing, sanitize_chat_field,
+    MAX_CHAT_SENDER_BYTES, MAX_CHAT_TEXT_BYTES, MAX_SSE_FILE_HISTORY, MAX_SSE_RING_EVENTS,
+    SseChatMessage, SseCollabFileEvent, SseEventKind, SseEventRecord, SseEventRing,
+    sanitize_chat_field,
 };
 
 /// Returns the canonical crate identifier.

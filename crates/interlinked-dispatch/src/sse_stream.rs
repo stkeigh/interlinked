@@ -13,17 +13,25 @@ use crate::router::{ViewNode, view_node_to_json};
 /// Maximum number of SSE events (and chat messages) retained in an [`SseEventRing`].
 pub const MAX_SSE_RING_EVENTS: usize = 128;
 
+/// Maximum number of collaborative file-transfer progress events retained in an [`SseEventRing`].
+pub const MAX_SSE_FILE_HISTORY: usize = 64;
+
 /// Maximum UTF-8 byte length permitted for a sanitized chat message text field.
 pub const MAX_CHAT_TEXT_BYTES: usize = 512;
 
 /// Maximum UTF-8 byte length permitted for a sanitized chat sender field.
 pub const MAX_CHAT_SENDER_BYTES: usize = 64;
 
+const MAX_FILE_STAGE_BYTES: usize = 32;
+const MAX_FILE_NAME_BYTES: usize = 128;
+const MAX_FILE_BLAKE3_HEX_BYTES: usize = 64;
+
 /// Discriminant for events emitted over the loopback SSE stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SseEventKind {
     ViewSnapshot,
     ChatMessage,
+    CollabFileTransfer,
     KillSwitchRevoked,
 }
 
@@ -34,6 +42,7 @@ impl SseEventKind {
         match self {
             Self::ViewSnapshot => "view",
             Self::ChatMessage => "chat",
+            Self::CollabFileTransfer => "collab_file",
             Self::KillSwitchRevoked => "revoked",
         }
     }
@@ -86,6 +95,96 @@ impl SseChatMessage {
     }
 }
 
+/// Validated collaborative file-transfer progress event stored in [`SseEventRing`]
+/// and streamed as `event: collab_file`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseCollabFileEvent {
+    pub id: u64,
+    pub transfer_id: u64,
+    pub stage: String,
+    pub filename: String,
+    pub bytes: usize,
+    pub chunk_index: u32,
+    pub total_chunks: u32,
+    pub blake3_hex: String,
+    pub verified_root: bool,
+}
+
+impl SseCollabFileEvent {
+    /// Serializes this file-transfer event into a canonical [`JsonValue`] object.
+    #[must_use]
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "id".to_string(),
+            JsonValue::Int(i64::try_from(self.id).unwrap_or(i64::MAX)),
+        );
+        map.insert(
+            "transfer_id".to_string(),
+            JsonValue::Int(i64::try_from(self.transfer_id).unwrap_or(i64::MAX)),
+        );
+        map.insert("stage".to_string(), JsonValue::Str(self.stage.clone()));
+        map.insert(
+            "filename".to_string(),
+            JsonValue::Str(self.filename.clone()),
+        );
+        map.insert(
+            "bytes".to_string(),
+            JsonValue::Int(i64::try_from(self.bytes).unwrap_or(i64::MAX)),
+        );
+        map.insert(
+            "chunk_index".to_string(),
+            JsonValue::Int(i64::from(self.chunk_index)),
+        );
+        map.insert(
+            "total_chunks".to_string(),
+            JsonValue::Int(i64::from(self.total_chunks)),
+        );
+        map.insert(
+            "blake3_hex".to_string(),
+            JsonValue::Str(self.blake3_hex.clone()),
+        );
+        map.insert(
+            "verified_root".to_string(),
+            JsonValue::Bool(self.verified_root),
+        );
+        JsonValue::Object(map)
+    }
+}
+
+fn validate_collab_file_fields(
+    stage: &str,
+    filename: &str,
+    blake3_hex: &str,
+) -> Result<(), DispatchError> {
+    let stage_ok = !stage.is_empty()
+        && stage.len() <= MAX_FILE_STAGE_BYTES
+        && stage
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if !stage_ok {
+        return Err(DispatchError::InvalidIntent(
+            "collab file stage must be 1..=32 lowercase ASCII/digit/'_'/'-' bytes".to_string(),
+        ));
+    }
+    if filename.len() > MAX_FILE_NAME_BYTES || filename.chars().any(char::is_control) {
+        return Err(DispatchError::InvalidIntent(
+            "collab file filename exceeds 128 bytes or contains control characters".to_string(),
+        ));
+    }
+    if blake3_hex.len() > MAX_FILE_BLAKE3_HEX_BYTES || blake3_hex.chars().any(char::is_control) {
+        return Err(DispatchError::InvalidIntent(
+            "collab file blake3_hex exceeds 64 bytes or contains control characters".to_string(),
+        ));
+    }
+    if !blake3_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DispatchError::InvalidIntent(
+            "collab file blake3_hex must contain only ASCII hex characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Single event entry recorded inside [`SseEventRing`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEventRecord {
@@ -114,11 +213,12 @@ impl SseEventRecord {
 }
 
 /// Bounded FIFO SSE event ring supporting monotonic event IDs, `Last-Event-ID` replay,
-/// sanitized chat history, and hardware kill-switch revocation notices.
+/// sanitized chat history, validated file-transfer progress, and hardware kill-switch notices.
 #[derive(Debug, Clone)]
 pub struct SseEventRing {
     events: VecDeque<SseEventRecord>,
     chat: VecDeque<SseChatMessage>,
+    files: VecDeque<SseCollabFileEvent>,
     next_id: u64,
 }
 
@@ -135,6 +235,7 @@ impl SseEventRing {
         Self {
             events: VecDeque::new(),
             chat: VecDeque::new(),
+            files: VecDeque::new(),
             next_id: 1,
         }
     }
@@ -195,6 +296,51 @@ impl SseEventRing {
         Ok((record, message))
     }
 
+    /// Validates collaborative file-transfer progress metadata, rejects control characters,
+    /// invalid stages, or oversized fields with [`DispatchError::InvalidIntent`], and appends
+    /// both a [`SseCollabFileEvent`] (capped at [`MAX_SSE_FILE_HISTORY`]) and a
+    /// [`SseEventKind::CollabFileTransfer`] record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_collab_file_event(
+        &mut self,
+        transfer_id: u64,
+        stage: &str,
+        filename: &str,
+        bytes: usize,
+        chunk_index: u32,
+        total_chunks: u32,
+        blake3_hex: &str,
+        verified_root: bool,
+    ) -> Result<(SseEventRecord, SseCollabFileEvent), DispatchError> {
+        validate_collab_file_fields(stage, filename, blake3_hex)?;
+
+        let id = self.allocate_id();
+        let event = SseCollabFileEvent {
+            id,
+            transfer_id,
+            stage: stage.to_string(),
+            filename: filename.to_string(),
+            bytes,
+            chunk_index,
+            total_chunks,
+            blake3_hex: blake3_hex.to_ascii_lowercase(),
+            verified_root,
+        };
+        let payload_json = event.to_json().to_compact_string();
+        let record = SseEventRecord {
+            id,
+            kind: SseEventKind::CollabFileTransfer,
+            payload_json,
+        };
+
+        self.files.push_back(event.clone());
+        while self.files.len() > MAX_SSE_FILE_HISTORY {
+            let _ = self.files.pop_front();
+        }
+        self.push_existing_record(record.clone());
+        Ok((record, event))
+    }
+
     /// Appends a [`SseEventKind::KillSwitchRevoked`] event carrying `{"revoked":true,"epoch":<epoch>}`.
     pub fn push_kill_switch_revoked(&mut self, epoch: u64) -> SseEventRecord {
         let payload_json = format!(r#"{{"revoked":true,"epoch":{epoch}}}"#);
@@ -234,6 +380,17 @@ impl SseEventRing {
         }
         let skip = self.chat.len().saturating_sub(limit);
         self.chat.iter().skip(skip).cloned().collect()
+    }
+
+    /// Returns up to `limit` most recent collaborative file-transfer events in ascending
+    /// chronological order.
+    #[must_use]
+    pub fn recent_file_events(&self, limit: usize) -> Vec<SseCollabFileEvent> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let skip = self.files.len().saturating_sub(limit);
+        self.files.iter().skip(skip).cloned().collect()
     }
 
     fn allocate_id(&mut self) -> u64 {
@@ -434,5 +591,97 @@ mod tests {
             Some(true)
         );
         Ok(())
+    }
+
+    #[test]
+    fn collab_file_event_roundtrips_and_replays_over_last_event_id() -> Result<(), DispatchError> {
+        let mut ring = SseEventRing::new();
+        let _ = ring.push_view(&sample_view("home"));
+        let digest = "A1B2".repeat(16);
+        let (rec, ev) =
+            ring.push_collab_file_event(42, "completed", "notes.md", 1024, 2, 2, &digest, true)?;
+
+        assert_eq!(rec.id, 2);
+        assert_eq!(rec.kind, SseEventKind::CollabFileTransfer);
+        assert_eq!(rec.kind.as_event_name(), "collab_file");
+        assert_eq!(ev.id, 2);
+        assert_eq!(ev.transfer_id, 42);
+        assert_eq!(ev.stage, "completed");
+        assert_eq!(ev.filename, "notes.md");
+        assert_eq!(ev.bytes, 1024);
+        assert_eq!(ev.chunk_index, 2);
+        assert_eq!(ev.total_chunks, 2);
+        assert_eq!(ev.blake3_hex, digest.to_ascii_lowercase());
+        assert!(ev.verified_root);
+
+        let replay = ring.events_since(Some(1));
+        assert_eq!(replay.len(), 1);
+        let wire = replay[0].format_wire();
+        assert!(wire.starts_with("id: 2\nevent: collab_file\ndata: "));
+        assert!(wire.contains(r#""verified_root":true"#));
+
+        let parsed = parse_json(&rec.payload_json)
+            .map_err(|err| DispatchError::InvalidIntent(err.to_string()))?;
+        assert_eq!(parsed, ev.to_json());
+        Ok(())
+    }
+
+    #[test]
+    fn collab_file_history_evicts_at_max_and_preserves_chronological_order()
+    -> Result<(), DispatchError> {
+        let mut ring = SseEventRing::new();
+        let total = MAX_SSE_FILE_HISTORY + 17;
+        for idx in 1..=total {
+            let _ =
+                ring.push_collab_file_event(idx as u64, "chunk", "data.bin", idx, 0, 1, "", false)?;
+        }
+
+        assert_eq!(ring.recent_file_events(0).len(), 0);
+        let all = ring.recent_file_events(total + 10);
+        assert_eq!(all.len(), MAX_SSE_FILE_HISTORY);
+        let expected_first = (total - MAX_SSE_FILE_HISTORY + 1) as u64;
+        assert_eq!(all.first().map(|e| e.transfer_id), Some(expected_first));
+        assert_eq!(all.last().map(|e| e.transfer_id), Some(total as u64));
+
+        let last_two = ring.recent_file_events(2);
+        assert_eq!(
+            last_two.iter().map(|e| e.transfer_id).collect::<Vec<_>>(),
+            vec![(total - 1) as u64, total as u64]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collab_file_event_rejects_invalid_stage_controls_and_oversized_fields() {
+        let mut ring = SseEventRing::new();
+        let too_long_stage = "a".repeat(MAX_FILE_STAGE_BYTES + 1);
+        let too_long_name = "f".repeat(MAX_FILE_NAME_BYTES + 1);
+        let too_long_hex = "a".repeat(MAX_FILE_BLAKE3_HEX_BYTES + 1);
+
+        let invalid_cases = [
+            ("", "ok.txt", ""),
+            ("Offered", "ok.txt", ""),
+            ("bad stage", "ok.txt", ""),
+            ("bad\nstage", "ok.txt", ""),
+            (too_long_stage.as_str(), "ok.txt", ""),
+            ("offered", "bad\r\nname.txt", ""),
+            ("offered", "bad\0name.txt", ""),
+            ("offered", too_long_name.as_str(), ""),
+            ("completed", "ok.txt", "zz"),
+            ("completed", "ok.txt", "ab\ncd"),
+            ("completed", "ok.txt", too_long_hex.as_str()),
+        ];
+
+        for (stage, name, hex) in invalid_cases {
+            assert!(
+                matches!(
+                    ring.push_collab_file_event(1, stage, name, 10, 0, 1, hex, false),
+                    Err(DispatchError::InvalidIntent(_))
+                ),
+                "expected rejection for stage={stage:?} name={name:?} hex={hex:?}"
+            );
+        }
+        assert_eq!(ring.latest_id(), 0);
+        assert!(ring.recent_file_events(10).is_empty());
     }
 }

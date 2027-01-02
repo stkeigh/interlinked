@@ -9,6 +9,7 @@ use interlinked_helper_host::HelperError;
 use interlinked_surface_proto::SurfaceProtoError;
 
 pub mod codec_helper_worker;
+pub mod collab_sse_bridge;
 pub mod gpu_fallback_shell;
 pub mod live_worker_exec;
 pub mod vsock_display_bridge;
@@ -17,10 +18,16 @@ pub mod wan_share_session;
 pub mod web_dual_place_bridge;
 
 pub use codec_helper_worker::{CodecHelperKind, CodecJobReceipt, dispatch_codec_helper_job};
+pub use collab_sse_bridge::{
+    PqCollabBridgeReport, PqCollabBridgeState, build_bridge_collab_session, ingest_pq_collab_frame,
+    run_pq_collab_loopback_into_bridge,
+};
 pub use gpu_fallback_shell::{
     AdaptiveFrameReceipt, AdaptiveShellBackend, DeviceFaultKind, ShellRenderTier,
 };
-pub use interlinked_dispatch::{SseChatMessage, SseEventKind, SseEventRecord, SseEventRing};
+pub use interlinked_dispatch::{
+    SseChatMessage, SseCollabFileEvent, SseEventKind, SseEventRecord, SseEventRing,
+};
 pub use live_worker_exec::run_real_helper_probe;
 pub use vsock_display_bridge::{
     GUEST_CID_MIN, GuestSurfaceMount, MAX_VSOCK_FRAME_BYTES, MicroVmCompositorSession,

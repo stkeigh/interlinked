@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod collab_transport;
 pub mod dtn;
 pub mod fragments;
 pub mod gossip;
@@ -16,6 +17,7 @@ pub mod wire;
 
 use std::fmt;
 
+pub use collab_transport::PqSessionTransport;
 pub use dtn::{DtnBundle, DtnLocator, DtnObjectEntry};
 pub use fragments::{
     FRAG_AUTH_MAGIC, FRAG_CHUNK_BYTES, FRAG_HEADER_LEN, FRAG_MAGIC, FRAG_REPLAY_WINDOW_IDS,
