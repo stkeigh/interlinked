@@ -8,19 +8,23 @@
 use std::collections::BTreeMap;
 
 use interlinked_cad_solve::{
-    Constraint, ConstraintKind, PointId, SketchPoint, SolveConfig, emit_dxf_r12_document,
+    Constraint, ConstraintKind, DxfEntity, PointId, SketchPoint, SolveConfig,
+    dxf_lines_to_sketch_points, emit_dxf_r12_document, roundtrip_dxf_r12,
     sketch_points_to_closed_dxf_lines, solve_sketch,
 };
 use interlinked_codec_indd::{
-    IDML_CLEAN_MIMETYPE, InddEndian, InddLimits, InddObjectRecord, build_synthetic_indd,
-    emit_idml_package_manifest, parse_indd_bytes, roundtrip_idml_package,
+    IDML_CLEAN_MIMETYPE, IdmlPageGeom, IdmlSpreadSpec, IdmlStyleSpec, IdmlTextFrame, InddEndian,
+    InddLimits, InddObjectRecord, build_synthetic_indd, emit_idml_package_manifest,
+    parse_indd_bytes, roundtrip_idml_package, verify_full_idml_roundtrip,
 };
 use interlinked_core::json::JsonValue;
+use interlinked_creative_core::color_cms::OkLch;
 use interlinked_creative_core::pdf_cos::{CosObj, append_incremental_update};
 use interlinked_creative_core::{
-    MAX_PDF_PAGES, MAX_SVG_PATH_COMMANDS, PdfPageSpec, RgbaImage, build_multipage_pdf_cos,
-    emit_svg_document_from_quads, encode_png_rgba8, encode_ppm_p6, flatten_svg_path_to_quads,
-    parse_multipage_pdf_cos, parse_svg_path_bounded, verify_png_chunks,
+    HarmonyScheme, MAX_PDF_PAGES, MAX_SVG_PATH_COMMANDS, PdfPageSpec, RgbaImage,
+    build_multipage_pdf_cos, decode_png_rgba8, emit_svg_document_from_quads, encode_png_rgba8,
+    encode_ppm_p6, flatten_svg_path_to_quads, generate_oklch_harmony, parse_multipage_pdf_cos,
+    parse_svg_path_bounded, verify_png_chunks,
 };
 use interlinked_crypto::blake3_hash;
 
@@ -55,6 +59,9 @@ enum CreativeSubcmd {
     CadDxf,
     PdfRoundtrip { pages: usize },
     IdmlRoundtrip,
+    PngRoundtrip,
+    DxfRoundtrip,
+    IdmlSpreads,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,13 +149,16 @@ pub(crate) fn cmd_creative(args: &[String]) -> i32 {
         CreativeSubcmd::CadDxf => execute_cad_dxf_demo(parsed.as_json),
         CreativeSubcmd::PdfRoundtrip { pages } => execute_pdf_roundtrip_demo(pages, parsed.as_json),
         CreativeSubcmd::IdmlRoundtrip => execute_idml_roundtrip_demo(parsed.as_json),
+        CreativeSubcmd::PngRoundtrip => execute_png_roundtrip_demo(parsed.as_json),
+        CreativeSubcmd::DxfRoundtrip => execute_dxf_roundtrip_demo(parsed.as_json),
+        CreativeSubcmd::IdmlSpreads => execute_idml_spreads_demo(parsed.as_json),
     }
 }
 
 fn parse_creative_args(args: &[String]) -> Result<CreativeCliArgs, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
-            "creative requires subcommand: svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo"
+            "creative requires subcommand: svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo | png-roundtrip-demo | dxf-roundtrip-demo | idml-spreads-demo"
                 .to_string(),
         );
     };
@@ -181,9 +191,12 @@ fn parse_creative_args(args: &[String]) -> Result<CreativeCliArgs, String> {
         "cad-dxf-demo" => CreativeSubcmd::CadDxf,
         "pdf-roundtrip-demo" => CreativeSubcmd::PdfRoundtrip { pages },
         "idml-roundtrip-demo" => CreativeSubcmd::IdmlRoundtrip,
+        "png-roundtrip-demo" => CreativeSubcmd::PngRoundtrip,
+        "dxf-roundtrip-demo" => CreativeSubcmd::DxfRoundtrip,
+        "idml-spreads-demo" => CreativeSubcmd::IdmlSpreads,
         other => {
             return Err(format!(
-                "unknown creative subcommand '{other}' (expected svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo)"
+                "unknown creative subcommand '{other}' (expected svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo | png-roundtrip-demo | dxf-roundtrip-demo | idml-spreads-demo)"
             ));
         }
     };
@@ -723,6 +736,244 @@ fn execute_idml_roundtrip_demo(as_json: bool) -> i32 {
     0
 }
 
+fn execute_png_roundtrip_demo(as_json: bool) -> i32 {
+    let seed = OkLch {
+        l: 0.72,
+        c: 0.14,
+        h_rad: 2.3,
+    };
+    let bg = [16u8, 20, 28];
+    let swatches = generate_oklch_harmony(seed, HarmonyScheme::Triadic, bg);
+    let accent = swatches.first().map_or([88u8, 166, 255, 255], |sw| {
+        [sw.srgb_u8[0], sw.srgb_u8[1], sw.srgb_u8[2], 255]
+    });
+    let Ok(cmds) = parse_svg_path_bounded(SAMPLE_SVG_PATH, MAX_SVG_PATH_COMMANDS) else {
+        return fail_err("failed parsing sample SVG path");
+    };
+    let quads = flatten_svg_path_to_quads(&cmds, SAMPLE_SVG_TOLERANCE);
+    let img = match RgbaImage::rasterize_quads(160, 160, [bg[0], bg[1], bg[2], 255], accent, &quads)
+    {
+        Ok(i) => i,
+        Err(e) => return fail_err(&e.to_string()),
+    };
+    let png = match encode_png_rgba8(&img) {
+        Ok(p) => p,
+        Err(e) => return fail_err(&e.to_string()),
+    };
+    let decoded = match decode_png_rgba8(&png) {
+        Ok(d) => d,
+        Err(e) => return fail_err(&e.to_string()),
+    };
+    let bit_exact = img == decoded;
+    let blake3_hex = hex_encode_32(&blake3_hash(&png));
+    if as_json {
+        let out = j_obj([
+            ("ok", JsonValue::Bool(bit_exact)),
+            (
+                "subcommand",
+                JsonValue::Str("png-roundtrip-demo".to_string()),
+            ),
+            ("width", JsonValue::Int(i64::from(decoded.width))),
+            ("height", JsonValue::Int(i64::from(decoded.height))),
+            ("pngBytes", j_usize(png.len())),
+            ("swatchCount", j_usize(swatches.len())),
+            ("bitExact", JsonValue::Bool(bit_exact)),
+            ("blake3", JsonValue::Str(blake3_hex)),
+        ]);
+        println!("{}", out.to_pretty_string().trim_end());
+    } else {
+        println!(
+            "creative png-roundtrip-demo: {}x{} | png={} B | swatches={} | bit_exact={} | blake3={}",
+            decoded.width,
+            decoded.height,
+            png.len(),
+            swatches.len(),
+            bit_exact,
+            blake3_hex
+        );
+    }
+    if bit_exact { 0 } else { 1 }
+}
+
+fn execute_dxf_roundtrip_demo(as_json: bool) -> i32 {
+    let mut points = vec![
+        SketchPoint::fixed(0.0, 0.0),
+        SketchPoint::new(2.4, 0.7),
+        SketchPoint::new(3.6, 3.3),
+    ];
+    let constraints = vec![
+        Constraint::new(
+            1,
+            ConstraintKind::Horizontal {
+                a: PointId(0),
+                b: PointId(1),
+            },
+        ),
+        Constraint::new(
+            2,
+            ConstraintKind::Distance {
+                a: PointId(0),
+                b: PointId(1),
+                dist: 3.0,
+            },
+        ),
+        Constraint::new(
+            3,
+            ConstraintKind::Perpendicular {
+                a1: PointId(0),
+                a2: PointId(1),
+                b1: PointId(1),
+                b2: PointId(2),
+            },
+        ),
+        Constraint::new(
+            4,
+            ConstraintKind::Distance {
+                a: PointId(1),
+                b: PointId(2),
+                dist: 4.0,
+            },
+        ),
+    ];
+    let solve = solve_sketch(&mut points, &constraints, &SolveConfig::default());
+    let mut entities = match sketch_points_to_closed_dxf_lines("SKETCH", &points) {
+        Ok(e) => e,
+        Err(e) => return fail_err(&e.to_string()),
+    };
+    entities.push(DxfEntity::Arc {
+        layer: "FILLET".to_string(),
+        cx: 0.0,
+        cy: 0.0,
+        radius: 1.5,
+        start_angle_deg: 0.0,
+        end_angle_deg: 90.0,
+    });
+    let (emitted, parsed, reemitted) = match roundtrip_dxf_r12(&entities) {
+        Ok(t) => t,
+        Err(e) => return fail_err(&e.to_string()),
+    };
+    let byte_identical = emitted == reemitted;
+    let vertices = dxf_lines_to_sketch_points(&parsed.entities).len();
+    let blake3_hex = hex_encode_32(&blake3_hash(emitted.as_bytes()));
+    if as_json {
+        let out = j_obj([
+            ("ok", JsonValue::Bool(solve.converged && byte_identical)),
+            (
+                "subcommand",
+                JsonValue::Str("dxf-roundtrip-demo".to_string()),
+            ),
+            ("acadVersion", JsonValue::Str(parsed.acad_version)),
+            ("converged", JsonValue::Bool(solve.converged)),
+            ("entityCount", j_usize(parsed.entities.len())),
+            ("uniqueVertices", j_usize(vertices)),
+            ("dxfBytes", j_usize(emitted.len())),
+            ("byteIdentical", JsonValue::Bool(byte_identical)),
+            ("blake3", JsonValue::Str(blake3_hex)),
+        ]);
+        println!("{}", out.to_pretty_string().trim_end());
+    } else {
+        println!(
+            "creative dxf-roundtrip-demo: {} | entities={} | vertices={} | bytes={} | byte_identical={} | blake3={}",
+            parsed.acad_version,
+            parsed.entities.len(),
+            vertices,
+            emitted.len(),
+            byte_identical,
+            blake3_hex
+        );
+    }
+    if solve.converged && byte_identical {
+        0
+    } else {
+        1
+    }
+}
+
+fn execute_idml_spreads_demo(as_json: bool) -> i32 {
+    let objects = vec![InddObjectRecord {
+        object_id: 1,
+        class_id: 0x0101,
+        payload: b"spread-meta".to_vec(),
+    }];
+    let bytes = match build_synthetic_indd(InddEndian::Little, 2, 11, &objects) {
+        Ok(b) => b,
+        Err(e) => return fail_err(&e.to_string()),
+    };
+    let doc = match parse_indd_bytes(&bytes, &InddLimits::default()) {
+        Ok(d) => d,
+        Err(e) => return fail_err(&e.to_string()),
+    };
+    let p1 = ["Lead story with spread & style integrity"];
+    let p2 = ["Colophon content for Wave X"];
+    let stories: [(&str, &[&str]); 2] = [("u1-lead", &p1), ("u2-colophon", &p2)];
+    let styles = vec![
+        IdmlStyleSpec {
+            name: "Body".to_string(),
+            font_size_pt: 11.0,
+            leading_pt: 14.5,
+        },
+        IdmlStyleSpec {
+            name: "Heading".to_string(),
+            font_size_pt: 18.0,
+            leading_pt: 22.0,
+        },
+    ];
+    let spreads = vec![IdmlSpreadSpec {
+        id: "spread_1".to_string(),
+        pages: vec![IdmlPageGeom {
+            id: "page_1".to_string(),
+            bounds_pt: [0.0, 0.0, 792.0, 612.0],
+        }],
+        text_frames: vec![
+            IdmlTextFrame {
+                id: "tf_1".to_string(),
+                parent_story: "u1-lead".to_string(),
+                bounds_pt: [36.0, 36.0, 400.0, 576.0],
+                applied_style: "Body".to_string(),
+            },
+            IdmlTextFrame {
+                id: "tf_2".to_string(),
+                parent_story: "u2-colophon".to_string(),
+                bounds_pt: [420.0, 36.0, 756.0, 576.0],
+                applied_style: "Heading".to_string(),
+            },
+        ],
+    }];
+    let (manifest, report) = match verify_full_idml_roundtrip(&doc, &stories, &spreads, &styles) {
+        Ok(res) => res,
+        Err(e) => return fail_err(&e.to_string()),
+    };
+    let manifest_bytes: usize = manifest.values().map(String::len).sum();
+    if as_json {
+        let out = j_obj([
+            ("ok", JsonValue::Bool(report.byte_identical)),
+            (
+                "subcommand",
+                JsonValue::Str("idml-spreads-demo".to_string()),
+            ),
+            ("entryCount", j_usize(report.entry_count)),
+            ("storyCount", j_usize(report.story_count)),
+            ("spreadCount", j_usize(report.spread_count)),
+            ("styleCount", j_usize(report.style_count)),
+            ("textFrameCount", j_usize(report.text_frame_count)),
+            ("manifestBytes", j_usize(manifest_bytes)),
+            ("byteIdentical", JsonValue::Bool(report.byte_identical)),
+        ]);
+        println!("{}", out.to_pretty_string().trim_end());
+    } else {
+        println!(
+            "creative idml-spreads-demo: entries={} | stories={} | spreads={} | styles={} | frames={} | byte_identical={}",
+            report.entry_count,
+            report.story_count,
+            report.spread_count,
+            report.style_count,
+            report.text_frame_count,
+            report.byte_identical
+        );
+    }
+    if report.byte_identical { 0 } else { 1 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,6 +1169,17 @@ mod tests {
         );
         assert_eq!(cmd_creative(&s(&["idml-roundtrip-demo"])), 0);
         assert_eq!(cmd_creative(&s(&["idml-roundtrip-demo", "--json"])), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn creative_png_dxf_and_idml_spreads_demos_pass() -> Result<(), String> {
+        assert_eq!(cmd_creative(&s(&["png-roundtrip-demo"])), 0);
+        assert_eq!(cmd_creative(&s(&["png-roundtrip-demo", "--json"])), 0);
+        assert_eq!(cmd_creative(&s(&["dxf-roundtrip-demo"])), 0);
+        assert_eq!(cmd_creative(&s(&["dxf-roundtrip-demo", "--json"])), 0);
+        assert_eq!(cmd_creative(&s(&["idml-spreads-demo"])), 0);
+        assert_eq!(cmd_creative(&s(&["idml-spreads-demo", "--json"])), 0);
         Ok(())
     }
 }

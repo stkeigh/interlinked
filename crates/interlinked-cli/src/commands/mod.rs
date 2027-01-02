@@ -207,13 +207,13 @@ COMMANDS:
   gui             Launch tabbed Mia workstation GUI (code | drongo | agent | terminal | command | studio), export BMP/TUI/HTML view, or render headless golden frame (--target, --tab, --headless-frame, --screenshot, --max-frames, --width, --height, --off-root, --view-tui, --view-html, --json)
   agent           Render DEC Mode 2026 synchronized output TUI status frame (--target, --render-frame, --json)
   learn           Build or persist RepoKnowledgeGraph, emit token-budgeted digest, ingest git/notes, run hybrid retrieval, and distill condensed skills (--target, --query, --max-tokens, --max-skills, --min-occurrences, --digest, --distill-skills, --out, --max-skill-tokens, --from-git, --max-commits, --from-note, --note-path, --write, --off-root, --json)
-  pm              Inspect or mutate persistent ProjectWorkspace (status | demo | idea | promote | focus | done) (--target, --title, --summary, --tags, --id, --off-root, --json)
+  pm              Inspect, summarize, or mutate persistent ProjectWorkspace (status | sprint-digest | demo | idea | promote | focus | done) (--target, --title, --summary, --tags, --id, --off-root, --json)
   share           Run live URSDP dual-place sharing over post-quantum XQF3 UDP or mint WAN relay tickets (loopback-demo | host | join | wan-ticket) (--bind, --host, --max-frames, --relay-hop, --node-id, --relay, --alpn, --json)
   skills          Provision on-demand ranked skills and active repo facts within a BPE token budget (provision --query <q> [--paths <a,b>] [--target <dir>] [--off-root] [--max-tokens <n>] [--max-skills <n>] [--json])
   collab          Run live PQ XQF3 UDP collaborative chat, BLAKE3 file transfer, and SSE bridge demos with Esc kill-switch (loopback-demo | sse-bridge-demo | host | send) (--bind, --out-dir, --max-events, --host, --message, --file, --channel, --json)
   web-mirror      Serve loopback-only live HTTP/1.1 + Last-Event-ID SSE mirror, /chat, /collab/file, and /collab/files of Mia workstation with RemotePeer DispatchRouter (--target, --off-root, --bind, --tab, --max-requests, --json)
   plan            Build deterministic Tier-1/2/3 harness task plan with verification gates and token-budgeted skills (--task, --paths, --target, --off-root, --max-tokens, --max-skills, --json)
-  creative        Run deterministic SVG, IDML manifest/round-trip, PNG/PPM raster, CAD DXF R12, or multi-page PDF COS round-trip demos (svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo) (--pages, --json)
+  creative        Run deterministic SVG, IDML, PNG/PPM, CAD DXF R12, or multi-page PDF COS round-trip demos (svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo | png-roundtrip-demo | dxf-roundtrip-demo | idml-spreads-demo) (--pages, --json)
   schema          Emit JSON Schema Draft 2020-12 for CLI commands (--command <name>)
   help            Show this usage guide",
         version = interlinked_core::VERSION

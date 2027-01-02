@@ -16,7 +16,7 @@ use interlinked_model::{FilterProxy, ItemModel, RoleSink, RoleValue, SortProxy};
 use interlinked_pm::{
     BlockDoc, BlockKind, Cycle, GoalOkr, IdeaCluster, MAX_FOCUS_WIP, Module, ProjectWorkspace,
     ROLE_CYCLE, ROLE_MODULE, ROLE_PRIORITY, ROLE_STATE, ROLE_TITLE, SymbolLink, WorkItem,
-    WorkItemModel,
+    WorkItemModel, compute_sprint_digest, render_sprint_digest_markdown, sprint_digest_to_json,
 };
 
 pub(crate) use super::learn_cmd::cmd_learn;
@@ -40,6 +40,7 @@ fn j_usize(n: usize) -> JsonValue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PmSubcmd {
     Status,
+    SprintDigest,
     Demo,
     Idea {
         title: String,
@@ -132,6 +133,7 @@ pub(crate) fn run_pm_with_home(args: &[String], home_override: Option<&Path>) ->
 
     match parsed.subcmd {
         PmSubcmd::Status => execute_pm_status(&root, &store, parsed.as_json),
+        PmSubcmd::SprintDigest => execute_pm_sprint_digest(&store, parsed.as_json),
         PmSubcmd::Demo => execute_pm_demo(&root, &store, parsed.as_json),
         PmSubcmd::Idea {
             title,
@@ -157,7 +159,9 @@ fn parse_pm_args(args: &[String]) -> Result<PmCliArgs, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "status" | "demo" | "idea" | "promote" | "focus" | "done" if subcmd_name.is_none() => {
+            "status" | "sprint-digest" | "demo" | "idea" | "promote" | "focus" | "done"
+                if subcmd_name.is_none() =>
+            {
                 subcmd_name = Some(args[i].clone());
             }
             "--target" => target = Some(next_flag_val(args, &mut i, "--target")?.to_string()),
@@ -190,6 +194,7 @@ fn build_pm_subcmd(
 ) -> Result<PmSubcmd, String> {
     match name {
         None | Some("status") => Ok(PmSubcmd::Status),
+        Some("sprint-digest") => Ok(PmSubcmd::SprintDigest),
         Some("demo") => Ok(PmSubcmd::Demo),
         Some("idea") => {
             let raw_title = title.ok_or_else(|| "pm idea requires --title <title>".to_string())?;
@@ -979,6 +984,27 @@ fn print_pm_human(report: &PmSnapshotReport) {
     }
 }
 
+fn execute_pm_sprint_digest(store: &PmStoreLoc, as_json: bool) -> i32 {
+    let (ws, persisted) = match load_pm_workspace_at(&store.path) {
+        Ok(pair) => pair,
+        Err(msg) => return fail_err(&msg),
+    };
+    let digest = compute_sprint_digest(&ws, &BTreeMap::new());
+    if as_json {
+        let out = j_obj([
+            ("ok", JsonValue::Bool(true)),
+            ("mode", JsonValue::Str("sprint-digest".to_string())),
+            ("storeMode", JsonValue::Str(store.mode.to_string())),
+            ("persisted", JsonValue::Bool(persisted)),
+            ("digest", sprint_digest_to_json(&digest)),
+        ]);
+        println!("{}", out.to_pretty_string().trim_end());
+    } else {
+        println!("{}", render_sprint_digest_markdown(&digest, 4_096));
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1185,6 +1211,20 @@ mod tests {
         assert_eq!(cmd_pm(&s(&["demo", "--target", &target, "--json"])), 0);
         assert!(!store.path.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn cmd_pm_sprint_digest_is_readonly_and_supports_json_and_markdown() -> Result<(), String> {
+        let dir = temp_fixture_dir("pm-sprint-digest")?;
+        let target = dir.to_string_lossy().to_string();
+        assert_eq!(
+            cmd_pm(&s(&["sprint-digest", "--target", &target, "--json"])),
+            0
+        );
+        assert_eq!(cmd_pm(&s(&["sprint-digest", "--target", &target])), 0);
+        assert!(!dir.join(".agents").exists());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
