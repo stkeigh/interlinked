@@ -19,6 +19,9 @@ use interlinked_creative_core::bezier_path::{
     CubicBez, Point2, QuadBez, cubic_to_quadratics_bounded,
 };
 use interlinked_creative_core::color_cms::{OkLch, RgbF32, linear_to_srgb, oklch_to_linear_srgb};
+use interlinked_creative_core::palette_gen::{
+    HarmonyScheme, PaletteSwatch, generate_oklch_harmony,
+};
 use interlinked_creative_core::pdf_cos::{
     PdfGlyphSpan, RedactionBox, redact_and_verify_fail_closed,
 };
@@ -27,7 +30,10 @@ use interlinked_creative_core::raster_export::{
 };
 use interlinked_creative_core::svg_emit::emit_svg_document_from_quads;
 use interlinked_crypto::blake3_hash;
-use interlinked_dsp::AudioRing;
+use interlinked_dsp::{
+    AdsrEnvelope, AdsrParams, AudioRing, MixTrack, PolyBlepOsc, ThreeBandEq, ThreeBandEqParams,
+    WavBuffer, WavFormat, WaveShape, decode_wav_bytes, encode_wav_pcm16, mix_tracks_stereo,
+};
 use interlinked_model::{CoalescableTx, CoalescedHistory, FrameRate, MergeOutcome, Tick};
 use mia_gpu::{
     CameraOrigin, DVec3, PrimKind, UberPrimitiveInstance, ZOOM_QUANTIZE_RATIO, choose_origin_3d,
@@ -164,20 +170,22 @@ pub enum CreativeExportKind {
     Png,
     Svg,
     Dxf,
+    Wav,
 }
 
 impl CreativeExportKind {
-    /// Returns the canonical lowercase format identifier (`"png"`, `"svg"`, `"dxf"`).
+    /// Returns the canonical lowercase format identifier (`"png"`, `"svg"`, `"dxf"`, `"wav"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Png => "png",
             Self::Svg => "svg",
             Self::Dxf => "dxf",
+            Self::Wav => "wav",
         }
     }
 
-    /// Returns the file extension without leading dot (`"png"`, `"svg"`, `"dxf"`).
+    /// Returns the file extension without leading dot (`"png"`, `"svg"`, `"dxf"`, `"wav"`).
     #[must_use]
     pub const fn extension(self) -> &'static str {
         self.as_str()
@@ -409,6 +417,13 @@ impl CreativeViewportState {
             linear_to_srgb(lin.b.clamp(0.0, 1.0)),
         );
         (srgb, in_gamut)
+    }
+
+    /// Generates a perceptual OKLCH color harmony relative to `seed` against the dark studio
+    /// background (`#181c26`), complete with sRGB bytes, hex strings, and WCAG 2.1 contrast ratios.
+    #[must_use]
+    pub fn proof_oklch_harmony(&self, seed: OkLch, scheme: HarmonyScheme) -> Vec<PaletteSwatch> {
+        generate_oklch_harmony(seed, scheme, [24, 28, 38])
     }
 
     /// Flattens a cubic Bézier stroke into a bounded contiguous quadratic chain for Slug GPU rendering.
@@ -654,6 +669,78 @@ impl CreativeViewportState {
         })
     }
 
+    /// Synthesizes a deterministic stereo PolyBLEP triad shaped by an ADSR envelope and 3-band
+    /// RBJ EQ, mixes via [`mix_tracks_stereo`], encodes to canonical PCM16 RIFF WAVE, verifies
+    /// the round-trip via [`decode_wav_bytes`], and records the summary digest.
+    pub fn export_wav_pcm16(
+        &mut self,
+        sample_rate: u32,
+        duration_ms: u32,
+    ) -> Result<CreativeExportArtifact, String> {
+        if !(8_000..=96_000).contains(&sample_rate) {
+            return Err(format!(
+                "invalid WAV sample_rate {sample_rate}Hz (expected 8000..=96000)"
+            ));
+        }
+        if !(20..=2_000).contains(&duration_ms) {
+            return Err(format!(
+                "invalid WAV duration_ms {duration_ms}ms (expected 20..=2000)"
+            ));
+        }
+        let frames_u64 = (u64::from(sample_rate) * u64::from(duration_ms)) / 1_000;
+        let frames =
+            usize::try_from(frames_u64).map_err(|_| "WAV frame count overflow".to_owned())?;
+
+        let tracks = [
+            synthesize_chord_track(
+                "root",
+                220.0,
+                WaveShape::Saw,
+                -0.5,
+                0.25,
+                sample_rate,
+                frames,
+            )?,
+            synthesize_chord_track(
+                "third",
+                277.18,
+                WaveShape::Sine,
+                0.0,
+                0.30,
+                sample_rate,
+                frames,
+            )?,
+            synthesize_chord_track(
+                "fifth",
+                329.63,
+                WaveShape::Square,
+                0.5,
+                0.20,
+                sample_rate,
+                frames,
+            )?,
+        ];
+        let mix = mix_tracks_stereo(&tracks, sample_rate).map_err(|e| e.to_string())?;
+        let wav_buf = WavBuffer {
+            format: WavFormat::Pcm16,
+            sample_rate,
+            channels: 2,
+            samples: mix.interleaved_stereo,
+        };
+        let bytes = encode_wav_pcm16(&wav_buf).map_err(|e| e.to_string())?;
+        verify_wav_round_trip(&bytes, sample_rate, frames)?;
+
+        let blake3_hex = blake3_hex_lower(&bytes);
+        let summary = format!("wav {sample_rate}Hz {duration_ms}ms {}B", bytes.len());
+        self.last_export_summary = Some(summary.clone());
+        Ok(CreativeExportArtifact {
+            kind: CreativeExportKind::Wav,
+            bytes,
+            summary,
+            blake3_hex,
+        })
+    }
+
     fn active_bezier_quads(&self, width: u32, height: u32) -> Vec<QuadBez> {
         let cx = f64::from(width) * 0.5 + self.canvas_offset.0;
         let cy = f64::from(height) * 0.5 + self.canvas_offset.1;
@@ -850,6 +937,89 @@ fn blake3_hex_lower(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+fn synthesize_chord_track(
+    name: &str,
+    freq_hz: f32,
+    shape: WaveShape,
+    pan: f32,
+    gain: f32,
+    sample_rate: u32,
+    frames: usize,
+) -> Result<MixTrack, String> {
+    let fs = sample_rate as f32;
+    let mut osc = PolyBlepOsc::new(fs, freq_hz, shape).map_err(|e| e.to_string())?;
+    let mut env = AdsrEnvelope::new(
+        fs,
+        AdsrParams {
+            attack_ms: 5.0,
+            decay_ms: 5.0,
+            sustain_level: 0.65,
+            release_ms: 5.0,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let mut eq = ThreeBandEq::new(
+        fs,
+        ThreeBandEqParams {
+            low_shelf_hz: 200.0,
+            low_gain_db: 1.5,
+            mid_hz: 1_000.0,
+            mid_q: 1.0,
+            mid_gain_db: -0.5,
+            high_shelf_hz: 2_800.0,
+            high_gain_db: 1.0,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let release_frame = (frames * 3) / 4;
+    let mut samples = Vec::with_capacity(frames);
+    env.note_on();
+    for idx in 0..frames {
+        if idx == release_frame {
+            env.note_off();
+        }
+        let raw = osc.next_sample() * env.next_sample();
+        samples.push(eq.process_sample(raw));
+    }
+    Ok(MixTrack {
+        name: name.to_owned(),
+        samples,
+        gain,
+        pan,
+    })
+}
+
+fn verify_wav_round_trip(bytes: &[u8], sample_rate: u32, frames: usize) -> Result<(), String> {
+    let decoded = decode_wav_bytes(bytes).map_err(|e| e.to_string())?;
+    if decoded.format != WavFormat::Pcm16 {
+        return Err(format!(
+            "unexpected decoded WAV format: {:?}",
+            decoded.format
+        ));
+    }
+    if decoded.sample_rate != sample_rate {
+        return Err(format!(
+            "WAV sample_rate mismatch: expected {sample_rate}, got {}",
+            decoded.sample_rate
+        ));
+    }
+    if decoded.channels != 2 {
+        return Err(format!(
+            "WAV channel mismatch: expected 2, got {}",
+            decoded.channels
+        ));
+    }
+    let expected_samples = frames.saturating_mul(2);
+    if decoded.samples.len() != expected_samples {
+        return Err(format!(
+            "WAV sample count mismatch: expected {expected_samples}, got {}",
+            decoded.samples.len()
+        ));
+    }
+    Ok(())
 }
 
 fn creative_quad(
@@ -1187,10 +1357,65 @@ mod tests {
         assert_eq!(CreativeExportKind::Png.as_str(), "png");
         assert_eq!(CreativeExportKind::Svg.extension(), "svg");
         assert_eq!(CreativeExportKind::Dxf.extension(), "dxf");
+        assert_eq!(CreativeExportKind::Wav.as_str(), "wav");
+        assert_eq!(CreativeExportKind::Wav.extension(), "wav");
 
         vp.apply_nudge(8.0, -4.0);
         assert_png_svg_exports(&mut vp)?;
         assert_dxf_export(&mut vp);
         Ok(())
+    }
+
+    #[test]
+    fn export_wav_pcm16_round_trips_and_validates_bounds() -> Result<(), String> {
+        let mut vp = CreativeViewportState::default();
+
+        assert!(vp.export_wav_pcm16(4_000, 100).is_err());
+        assert!(vp.export_wav_pcm16(192_000, 100).is_err());
+        assert!(vp.export_wav_pcm16(44_100, 10).is_err());
+        assert!(vp.export_wav_pcm16(44_100, 3_000).is_err());
+
+        let art = vp.export_wav_pcm16(44_100, 100)?;
+        assert_eq!(art.kind, CreativeExportKind::Wav);
+        assert_eq!(art.blake3_hex.len(), 64);
+        assert!(art.bytes.starts_with(b"RIFF"));
+        assert_eq!(&art.bytes[8..12], b"WAVE");
+        assert_eq!(art.bytes.len(), 17_684);
+        assert_eq!(art.summary, "wav 44100Hz 100ms 17684B");
+        assert_eq!(vp.last_export_summary(), Some(art.summary.as_str()));
+
+        let decoded = decode_wav_bytes(&art.bytes).map_err(|e| e.to_string())?;
+        assert_eq!(decoded.format, WavFormat::Pcm16);
+        assert_eq!(decoded.sample_rate, 44_100);
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.samples.len(), 4_410 * 2);
+
+        // Determinism check against a second fresh viewport.
+        let mut vp2 = CreativeViewportState::default();
+        let art2 = vp2.export_wav_pcm16(44_100, 100)?;
+        assert_eq!(art.blake3_hex, art2.blake3_hex);
+
+        // Low-rate boundary (8_000 Hz, 20 ms) succeeds cleanly.
+        let min_art = vp.export_wav_pcm16(8_000, 20)?;
+        assert_eq!(min_art.summary, "wav 8000Hz 20ms 684B");
+        Ok(())
+    }
+
+    #[test]
+    fn proof_oklch_harmony_generates_contrast_annotated_swatches() {
+        let vp = CreativeViewportState::default();
+        let seed = OkLch::new(0.68, 0.16, 2.2);
+
+        let comp = vp.proof_oklch_harmony(seed, HarmonyScheme::Complementary);
+        let triad = vp.proof_oklch_harmony(seed, HarmonyScheme::Triadic);
+        let mono = vp.proof_oklch_harmony(seed, HarmonyScheme::Monochromatic);
+
+        assert_eq!(comp.len(), 2);
+        assert_eq!(triad.len(), 3);
+        assert_eq!(mono.len(), 5);
+        for swatch in comp.iter().chain(triad.iter()).chain(mono.iter()) {
+            assert!(swatch.hex.starts_with('#') && swatch.hex.len() == 7);
+            assert!((1.0..=21.0).contains(&swatch.contrast_vs_bg));
+        }
     }
 }
