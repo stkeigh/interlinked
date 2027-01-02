@@ -235,7 +235,7 @@ fn verify_designmap_matches_doc(
     Ok(())
 }
 
-fn check_entry_size(label: &str, content: &str) -> Result<(), InddError> {
+pub(crate) fn check_entry_size(label: &str, content: &str) -> Result<(), InddError> {
     if content.len() > MAX_IDML_ENTRY_BYTES {
         return Err(InddError::InvalidIdml(format!(
             "entry {label} exceeds MAX_IDML_ENTRY_BYTES ({MAX_IDML_ENTRY_BYTES})"
@@ -244,7 +244,7 @@ fn check_entry_size(label: &str, content: &str) -> Result<(), InddError> {
     Ok(())
 }
 
-fn validate_archive_path(path: &str) -> Result<(), InddError> {
+pub(crate) fn validate_archive_path(path: &str) -> Result<(), InddError> {
     if path.is_empty() {
         return Err(InddError::InvalidIdml("empty archive path".to_string()));
     }
@@ -371,7 +371,7 @@ fn extract_content_paragraphs(story_body: &str) -> Result<Vec<String>, InddError
     Ok(paragraphs)
 }
 
-fn extract_element_parts<'a>(
+pub(crate) fn extract_element_parts<'a>(
     xml: &'a str,
     open_prefix: &str,
     close_tag: &str,
@@ -403,7 +403,7 @@ fn extract_element_parts<'a>(
     Ok((open_tag, body))
 }
 
-fn find_tag_end(xml: &str, start: usize) -> Result<usize, InddError> {
+pub(crate) fn find_tag_end(xml: &str, start: usize) -> Result<usize, InddError> {
     let mut in_quote = false;
     for (offset, ch) in xml[start..].char_indices() {
         match ch {
@@ -415,7 +415,7 @@ fn find_tag_end(xml: &str, start: usize) -> Result<usize, InddError> {
     Err(InddError::InvalidIdml("unterminated XML tag".to_string()))
 }
 
-fn extract_xml_attr(tag: &str, name: &str) -> Result<String, InddError> {
+pub(crate) fn extract_xml_attr(tag: &str, name: &str) -> Result<String, InddError> {
     let mut pos = 0usize;
     let bytes = tag.as_bytes();
     while pos < bytes.len() {

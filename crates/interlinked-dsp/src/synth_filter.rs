@@ -13,7 +13,7 @@ const BUTTERWORTH_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// Minimum sample rate required so the BS.1770 K-weighting shelf stays below Nyquist.
 const MIN_LOUDNESS_SAMPLE_RATE_HZ: f32 = 4_000.0;
 
-/// Errors returned by DSP constructors and transforms.
+/// Errors returned by DSP constructors, codecs, mixers, and transforms.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DspError {
     /// FFT buffer length was zero or not a power of two.
@@ -22,6 +22,30 @@ pub enum DspError {
     InvalidSampleRate(f32),
     /// Cutoff or oscillator frequency was non-finite, non-positive, or at/above Nyquist.
     InvalidCutoff(f32),
+    /// RIFF WAVE header or chunk structure was malformed, truncated, or had trailing bytes.
+    InvalidWavHeader(&'static str),
+    /// RIFF WAVE audio format tag or bit depth is not supported.
+    UnsupportedWavFormat {
+        /// Format tag from the `fmt ` chunk (`1` = PCM, `3` = IEEE float).
+        audio_format: u16,
+        /// Bits per sample from the `fmt ` chunk.
+        bits_per_sample: u16,
+    },
+    /// Channel count was zero or exceeded the supported limit.
+    InvalidChannelCount(u16),
+    /// Frame count exceeded the maximum allowed WAV frame limit.
+    FrameLimitExceeded(usize),
+    /// Sample count was not evenly divisible by the channel count.
+    UnalignedSampleBuffer {
+        /// Number of interleaved samples provided.
+        samples: usize,
+        /// Channel count.
+        channels: u16,
+    },
+    /// Audio sample, gain, or pan value was NaN or infinite.
+    NonFiniteAudioValue(&'static str),
+    /// Pan parameter was outside the valid range `[-1.0, 1.0]`.
+    InvalidPan(f32),
 }
 
 impl fmt::Display for DspError {
@@ -35,6 +59,34 @@ impl fmt::Display for DspError {
             }
             Self::InvalidCutoff(cutoff) => {
                 write!(f, "invalid cutoff/frequency: {cutoff} Hz")
+            }
+            Self::InvalidWavHeader(reason) => {
+                write!(f, "invalid WAV header: {reason}")
+            }
+            Self::UnsupportedWavFormat {
+                audio_format,
+                bits_per_sample,
+            } => write!(
+                f,
+                "unsupported WAV format tag {audio_format} at {bits_per_sample} bits/sample"
+            ),
+            Self::InvalidChannelCount(channels) => {
+                write!(f, "invalid channel count: {channels}")
+            }
+            Self::FrameLimitExceeded(frames) => {
+                write!(f, "frame count {frames} exceeds maximum WAV frame limit")
+            }
+            Self::UnalignedSampleBuffer { samples, channels } => {
+                write!(
+                    f,
+                    "sample buffer length {samples} is not divisible by {channels} channels"
+                )
+            }
+            Self::NonFiniteAudioValue(kind) => {
+                write!(f, "non-finite {kind} encountered")
+            }
+            Self::InvalidPan(pan) => {
+                write!(f, "invalid pan value {pan}: expected range [-1.0, 1.0]")
             }
         }
     }

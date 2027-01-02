@@ -407,7 +407,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "pm",
-        description: "Inspect or mutate persistent Ring-1 ProjectWorkspace (.agents/pm.json or off-root store): status, demo, idea, promote, focus, and done.",
+        description: "Inspect, summarize (sprint-digest), or mutate persistent Ring-1 ProjectWorkspace (.agents/pm.json or off-root store): status, sprint-digest, demo, idea, promote, focus, and done.",
         flags: &[
             "--target",
             "--title",
@@ -486,7 +486,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "creative",
-        description: "Run deterministic SVG Bézier flattening (svg-demo), clean-room IDML package manifest emission (indd-demo), RGBA8 PNG/PPM software rasterization (raster-demo), 2D parametric CAD sketch solving + ASCII DXF R12 export (cad-dxf-demo), multi-page PDF COS incremental-update round-trip (pdf-roundtrip-demo), or IDML package round-trip parity verification (idml-roundtrip-demo).",
+        description: "Run deterministic SVG Bézier flattening (svg-demo), IDML manifest/round-trip/spreads (indd-demo, idml-roundtrip-demo, idml-spreads-demo), RGBA8 PNG/PPM encode & decode round-trip with OKLCH harmony (raster-demo, png-roundtrip-demo), 2D parametric CAD sketch solving + ASCII DXF R12 round-trip (cad-dxf-demo, dxf-roundtrip-demo), or multi-page PDF COS incremental-update round-trip (pdf-roundtrip-demo).",
         flags: &["--pages", "--json"],
     },
     CommandSpec {

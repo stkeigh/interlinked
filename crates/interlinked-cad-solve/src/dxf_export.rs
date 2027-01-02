@@ -13,13 +13,14 @@ pub const MAX_DXF_ENTITIES: usize = 8_192;
 const MAX_LAYER_NAME_BYTES: usize = 64;
 const NEGATIVE_ZERO_EPSILON: f64 = 5e-7;
 
-/// Validation and emission errors for ASCII DXF R12 export.
+/// Validation and emission errors for ASCII DXF R12 export and import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DxfError {
     InvalidCoordinate,
     TooManyEntities { count: usize, max: usize },
     InvalidLayerName(String),
     InvalidRadius,
+    ParseError(String),
 }
 
 impl fmt::Display for DxfError {
@@ -35,7 +36,10 @@ impl fmt::Display for DxfError {
                 write!(f, "Invalid DXF layer name: {name:?}")
             }
             Self::InvalidRadius => {
-                write!(f, "DXF circle radius must be finite and strictly positive")
+                write!(f, "DXF radius must be finite and strictly positive")
+            }
+            Self::ParseError(msg) => {
+                write!(f, "DXF parse error: {msg}")
             }
         }
     }
@@ -63,6 +67,14 @@ pub enum DxfEntity {
         layer: String,
         x: f64,
         y: f64,
+    },
+    Arc {
+        layer: String,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        start_angle_deg: f64,
+        end_angle_deg: f64,
     },
 }
 
@@ -200,6 +212,28 @@ fn emit_entity(out: &mut String, entity: &DxfEntity) -> Result<(), DxfError> {
             let _ = write!(
                 out,
                 "0\nPOINT\n8\n{layer}\n10\n{x:.6}\n20\n{y:.6}\n30\n0.000000\n"
+            );
+        }
+        DxfEntity::Arc {
+            layer,
+            cx,
+            cy,
+            radius,
+            start_angle_deg,
+            end_angle_deg,
+        } => {
+            validate_dxf_layer(layer)?;
+            let cx = normalize_coord(*cx)?;
+            let cy = normalize_coord(*cy)?;
+            if !radius.is_finite() || *radius <= 0.0 {
+                return Err(DxfError::InvalidRadius);
+            }
+            let start_angle_deg = normalize_coord(*start_angle_deg)?;
+            let end_angle_deg = normalize_coord(*end_angle_deg)?;
+            let _ = write!(
+                out,
+                "0\nARC\n8\n{layer}\n10\n{cx:.6}\n20\n{cy:.6}\n30\n0.000000\n\
+                 40\n{radius:.6}\n50\n{start_angle_deg:.6}\n51\n{end_angle_deg:.6}\n"
             );
         }
     }
@@ -446,5 +480,69 @@ mod tests {
         );
         assert!(!DxfError::InvalidCoordinate.to_string().is_empty());
         assert!(!DxfError::InvalidRadius.to_string().is_empty());
+    }
+
+    #[test]
+    fn arc_emits_canonical_group_codes_and_rejects_invalid_params() -> Result<(), DxfError> {
+        let dxf = emit_dxf_r12_document(&[DxfEntity::Arc {
+            layer: "ARC_LAYER".to_string(),
+            cx: 1.0,
+            cy: -2.0,
+            radius: 3.5,
+            start_angle_deg: -0.0,
+            end_angle_deg: 180.0,
+        }])?;
+        assert!(dxf.contains(
+            "0\nARC\n8\nARC_LAYER\n10\n1.000000\n20\n-2.000000\n30\n0.000000\n\
+             40\n3.500000\n50\n0.000000\n51\n180.000000\n"
+        ));
+
+        for bad_radius in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                emit_dxf_r12_document(&[DxfEntity::Arc {
+                    layer: "A".to_string(),
+                    cx: 0.0,
+                    cy: 0.0,
+                    radius: bad_radius,
+                    start_angle_deg: 0.0,
+                    end_angle_deg: 90.0,
+                }]),
+                Err(DxfError::InvalidRadius)
+            );
+        }
+        assert_eq!(
+            emit_dxf_r12_document(&[DxfEntity::Arc {
+                layer: "A".to_string(),
+                cx: 0.0,
+                cy: 0.0,
+                radius: 1.0,
+                start_angle_deg: f64::NAN,
+                end_angle_deg: 90.0,
+            }]),
+            Err(DxfError::InvalidCoordinate)
+        );
+        assert_eq!(
+            emit_dxf_r12_document(&[DxfEntity::Arc {
+                layer: "A".to_string(),
+                cx: 0.0,
+                cy: 0.0,
+                radius: 1.0,
+                start_angle_deg: 0.0,
+                end_angle_deg: f64::NEG_INFINITY,
+            }]),
+            Err(DxfError::InvalidCoordinate)
+        );
+        assert!(matches!(
+            emit_dxf_r12_document(&[DxfEntity::Arc {
+                layer: "BAD LAYER".to_string(),
+                cx: 0.0,
+                cy: 0.0,
+                radius: 1.0,
+                start_angle_deg: 0.0,
+                end_angle_deg: 90.0,
+            }]),
+            Err(DxfError::InvalidLayerName(_))
+        ));
+        Ok(())
     }
 }

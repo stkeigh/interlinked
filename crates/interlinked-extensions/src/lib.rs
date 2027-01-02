@@ -8,10 +8,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod capability_lock;
 pub mod manifest;
 pub mod store;
 pub mod theme;
 
+pub use capability_lock::{
+    CapabilityPolicy, EscalationReport, ExtensionCapability, ExtensionLockEntry, ExtensionLockfile,
+    LOCKFILE_SCHEMA_VERSION, diff_capability_escalation, encode_lockfile_lines,
+    parse_lockfile_lines, verify_lock_entry_install,
+};
 pub use manifest::{
     ExtensionError, ExtensionKind, ExtensionManifest, PackageId, ProjectPluginPin, TrustTier,
     validate_safe_display_text, verify_pins_for_export,
@@ -439,5 +445,306 @@ mod tests {
             ),
             Err(ExtensionError::RevokedDigest)
         );
+    }
+
+    fn sample_lock_entry(
+        package_id: &str,
+        repo_id: u64,
+        byte: u8,
+        caps: &[ExtensionCapability],
+    ) -> ExtensionLockEntry {
+        let blake3_hex = format!("{byte:02x}").repeat(32);
+        ExtensionLockEntry {
+            package_id: package_id.to_owned(),
+            repo_id,
+            version: "1.2.3".to_owned(),
+            blake3_hex,
+            capabilities: caps.iter().copied().collect(),
+            published_at_secs: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn capability_str_round_trip_and_default_policy() -> Result<(), ExtensionError> {
+        let all = [
+            ExtensionCapability::ThemeOnly,
+            ExtensionCapability::ReadWorkspace,
+            ExtensionCapability::WriteWorkspace,
+            ExtensionCapability::LoopbackNetwork,
+            ExtensionCapability::McpReadOnlyTool,
+            ExtensionCapability::McpMutatingTool,
+        ];
+        for cap in all {
+            assert_eq!(ExtensionCapability::parse_str(cap.as_str())?, cap);
+            assert_eq!(cap.to_string(), cap.as_str());
+        }
+        assert!(ExtensionCapability::parse_str("root_shell").is_err());
+
+        let policy = CapabilityPolicy::default();
+        assert!(policy.require_hold_window);
+        assert!(policy.allowed.contains(&ExtensionCapability::ThemeOnly));
+        assert!(policy.allowed.contains(&ExtensionCapability::ReadWorkspace));
+        assert!(
+            policy
+                .allowed
+                .contains(&ExtensionCapability::McpReadOnlyTool)
+        );
+        assert!(
+            !policy
+                .allowed
+                .contains(&ExtensionCapability::WriteWorkspace)
+        );
+        assert!(
+            !policy
+                .allowed
+                .contains(&ExtensionCapability::LoopbackNetwork)
+        );
+        assert!(
+            !policy
+                .allowed
+                .contains(&ExtensionCapability::McpMutatingTool)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn diff_capability_escalation_detects_none_downgrade_and_escalation() {
+        let base = sample_lock_entry(
+            "io.github.acme.tool",
+            101,
+            0xaa,
+            &[
+                ExtensionCapability::ThemeOnly,
+                ExtensionCapability::ReadWorkspace,
+            ],
+        );
+        let same = sample_lock_entry(
+            "io.github.acme.tool",
+            101,
+            0xbb,
+            &[
+                ExtensionCapability::ThemeOnly,
+                ExtensionCapability::ReadWorkspace,
+            ],
+        );
+        let none = diff_capability_escalation(&base, &same);
+        assert!(none.added_capabilities.is_empty());
+        assert!(!none.requires_operator_approval);
+
+        let reduced = sample_lock_entry(
+            "io.github.acme.tool",
+            101,
+            0xcc,
+            &[ExtensionCapability::ThemeOnly],
+        );
+        let downgrade = diff_capability_escalation(&base, &reduced);
+        assert!(downgrade.added_capabilities.is_empty());
+        assert!(!downgrade.requires_operator_approval);
+
+        let escalated = sample_lock_entry(
+            "io.github.acme.tool",
+            101,
+            0xdd,
+            &[
+                ExtensionCapability::ThemeOnly,
+                ExtensionCapability::ReadWorkspace,
+                ExtensionCapability::McpMutatingTool,
+                ExtensionCapability::WriteWorkspace,
+            ],
+        );
+        let report = diff_capability_escalation(&base, &escalated);
+        assert!(report.requires_operator_approval);
+        assert_eq!(
+            report.added_capabilities,
+            vec![
+                ExtensionCapability::WriteWorkspace,
+                ExtensionCapability::McpMutatingTool,
+            ]
+        );
+    }
+
+    #[test]
+    fn verify_lock_entry_install_enforces_fail_closed_checks() -> Result<(), ExtensionError> {
+        let entry = sample_lock_entry(
+            "io.github.acme.theme",
+            55,
+            0x12,
+            &[
+                ExtensionCapability::ThemeOnly,
+                ExtensionCapability::McpReadOnlyTool,
+            ],
+        );
+        let policy = CapabilityPolicy::default();
+        let mut revocations = RevocationList::new();
+        let after_hold = entry.published_at_secs + HOLD_WINDOW_SECS;
+
+        // Clean pass after 48h hold window elapses.
+        verify_lock_entry_install(&entry, &policy, &revocations, after_hold)?;
+
+        // Hold window not elapsed fails closed (and backward clock skew fails closed).
+        assert!(matches!(
+            verify_lock_entry_install(&entry, &policy, &revocations, after_hold - 1),
+            Err(ExtensionError::HoldWindowNotElapsed {
+                remaining_secs: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            verify_lock_entry_install(&entry, &policy, &revocations, entry.published_at_secs - 5),
+            Err(ExtensionError::HoldWindowNotElapsed {
+                remaining_secs: HOLD_WINDOW_SECS,
+                ..
+            })
+        ));
+
+        // Disabling hold window allows immediate install of otherwise safe entry.
+        let no_hold = CapabilityPolicy {
+            require_hold_window: false,
+            ..policy.clone()
+        };
+        verify_lock_entry_install(&entry, &no_hold, &revocations, entry.published_at_secs)?;
+
+        // Revoked digest fails closed immediately.
+        revocations.revoke([0x12u8; 32]);
+        assert_eq!(
+            verify_lock_entry_install(&entry, &policy, &revocations, after_hold),
+            Err(ExtensionError::RevokedDigest)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_lock_entry_install_rejects_bad_identity_hex_and_caps() {
+        let policy = CapabilityPolicy::default();
+        let revocations = RevocationList::new();
+        let after_hold = 1_700_000_000 + HOLD_WINDOW_SECS;
+
+        let mut bad_cap = sample_lock_entry(
+            "io.github.acme.tool",
+            55,
+            0x34,
+            &[ExtensionCapability::WriteWorkspace],
+        );
+        assert!(matches!(
+            verify_lock_entry_install(&bad_cap, &policy, &revocations, after_hold),
+            Err(ExtensionError::InvalidManifest(_))
+        ));
+
+        bad_cap.capabilities = [ExtensionCapability::ThemeOnly].into_iter().collect();
+        bad_cap.blake3_hex = "ABCD".repeat(16);
+        assert!(matches!(
+            verify_lock_entry_install(&bad_cap, &policy, &revocations, after_hold),
+            Err(ExtensionError::InvalidManifest(_))
+        ));
+        bad_cap.blake3_hex = "ab".repeat(31);
+        assert!(matches!(
+            verify_lock_entry_install(&bad_cap, &policy, &revocations, after_hold),
+            Err(ExtensionError::InvalidManifest(_))
+        ));
+
+        let bad_pkg = sample_lock_entry(
+            "com.evil.spoof.pkg",
+            55,
+            0x34,
+            &[ExtensionCapability::ThemeOnly],
+        );
+        assert!(matches!(
+            verify_lock_entry_install(&bad_pkg, &policy, &revocations, after_hold),
+            Err(ExtensionError::InvalidPackageId(_))
+        ));
+
+        let zero_repo = sample_lock_entry(
+            "io.github.acme.pkg",
+            0,
+            0x34,
+            &[ExtensionCapability::ThemeOnly],
+        );
+        assert!(matches!(
+            verify_lock_entry_install(&zero_repo, &policy, &revocations, after_hold),
+            Err(ExtensionError::InvalidPackageId(_))
+        ));
+    }
+
+    #[test]
+    fn lockfile_line_codec_round_trips_deterministically() -> Result<(), ExtensionError> {
+        let mut lock = ExtensionLockfile::default();
+        let entry_b = sample_lock_entry(
+            "io.github.zeta.theme",
+            20,
+            0xef,
+            &[
+                ExtensionCapability::McpReadOnlyTool,
+                ExtensionCapability::ThemeOnly,
+            ],
+        );
+        let entry_a = sample_lock_entry("io.github.alpha.empty", 10, 0x01, &[]);
+        lock.entries.insert(entry_b.package_id.clone(), entry_b);
+        lock.entries.insert(entry_a.package_id.clone(), entry_a);
+
+        let encoded = encode_lockfile_lines(&lock)?;
+        assert!(!encoded.contains('\r'));
+        let decoded = parse_lockfile_lines(&encoded)?;
+        assert_eq!(decoded, lock);
+        assert_eq!(encode_lockfile_lines(&decoded)?, encoded);
+
+        let alpha_pos = encoded.find("io.github.alpha.empty");
+        let zeta_pos = encoded.find("io.github.zeta.theme");
+        assert!(alpha_pos.is_some() && zeta_pos.is_some() && alpha_pos < zeta_pos);
+
+        let empty_lock = ExtensionLockfile::default();
+        let empty_encoded = encode_lockfile_lines(&empty_lock)?;
+        assert_eq!(parse_lockfile_lines(&empty_encoded)?, empty_lock);
+        Ok(())
+    }
+
+    #[test]
+    fn lockfile_line_codec_rejects_malformed_inputs() {
+        let good_hex = "a1".repeat(32);
+        let valid_line =
+            format!("io.github.acme.pkg\t42\t1.0.0\t{good_hex}\t1700000000\ttheme_only");
+        let bad_cases = [
+            String::new(),
+            "wrong-header schema=1\n".to_owned(),
+            "interlinked-ext-lock-v1 schema=2\n".to_owned(),
+            format!("interlinked-ext-lock-v1 schema=1\r\n{valid_line}\r\n"),
+            format!("interlinked-ext-lock-v1 schema=1\n{valid_line}\x1b\n"),
+            format!("interlinked-ext-lock-v1 schema=1\n{valid_line}\n\n"),
+            "interlinked-ext-lock-v1 schema=1\nio.github.acme.pkg\t42\t1.0.0\n".to_owned(),
+            format!("interlinked-ext-lock-v1 schema=1\n{valid_line}\n{valid_line}\n"),
+            format!(
+                "interlinked-ext-lock-v1 schema=1\nio.github.acme.pkg\t42\t1.0.0\t{}\t1700000000\ttheme_only\n",
+                "ZZ".repeat(32)
+            ),
+            format!(
+                "interlinked-ext-lock-v1 schema=1\nio.github.acme.pkg\t42\t1.0.0\t{good_hex}\t1700000000\ttheme_only,theme_only\n"
+            ),
+            format!(
+                "interlinked-ext-lock-v1 schema=1\nio.github.acme.pkg\t42\t1.0.0\t{good_hex}\t1700000000\tshell_exec\n"
+            ),
+            format!(
+                "interlinked-ext-lock-v1 schema=1\nio.github.acme.pkg\tnotanumber\t1.0.0\t{good_hex}\t1700000000\ttheme_only\n"
+            ),
+            format!(
+                "interlinked-ext-lock-v1 schema=1\nio.github.acme.pkg\t42\t1.0.0\t{good_hex}\tbadtime\ttheme_only\n"
+            ),
+        ];
+        for raw in bad_cases {
+            assert!(
+                parse_lockfile_lines(&raw).is_err(),
+                "expected parse rejection for malformed lockfile"
+            );
+        }
+
+        let mut mismatched = ExtensionLockfile::default();
+        let entry = sample_lock_entry(
+            "io.github.acme.pkg",
+            42,
+            0xab,
+            &[ExtensionCapability::ThemeOnly],
+        );
+        mismatched
+            .entries
+            .insert("io.github.other.key".to_owned(), entry);
+        assert!(encode_lockfile_lines(&mismatched).is_err());
     }
 }
