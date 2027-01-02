@@ -6,9 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod pool_router;
 pub mod protocol;
 pub mod supervisor;
 
+pub use pool_router::{
+    HelperPoolConfig, HelperPoolHealthSnapshot, HelperPoolRouter, HelperSlotState, HelperSlotStatus,
+};
 pub use protocol::{
     HELPER_LINE_PREFIX, HelperError, HelperKind, HelperLimits, HelperRequest, HelperResponse,
     decode_helper_response_line, decode_hex_32, encode_helper_request, encode_helper_response,

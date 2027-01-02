@@ -6,10 +6,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod action_grammar;
 pub mod circuit;
 pub mod client;
 pub mod distiller_service;
 
+pub use action_grammar::{
+    AllowedActionSpec, MAX_ACTION_ARGS, MAX_ACTION_JSON_BYTES, SlmSavingsLedger,
+    SlmSavingsSnapshot, ValidatedActionCall, validate_action_enum_json,
+};
 pub use circuit::{CircuitBreaker, CircuitState, DEFAULT_COOLDOWN_MS, DEFAULT_FAILURE_THRESHOLD};
 pub use client::{
     BrainError, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_SLM_TIMEOUT_MS, LocalSlmClient, LocalSlmConfig,
