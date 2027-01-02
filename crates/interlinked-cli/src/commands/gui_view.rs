@@ -404,4 +404,136 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn vcs_draft_keyboard_typing_commits_staged_file_and_clears_diff_hunks() -> Result<(), String> {
+        use std::process::{Command, Stdio};
+
+        let seq = GUI_VIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = env::temp_dir().join(format!(
+            "interlinked-cli-gui-vcs-draft-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let home = base.join("home");
+        fs::create_dir_all(repo.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        let _guard = RaiiTempGuard { path: base };
+
+        let tracked = repo.join("src/lib.rs");
+        fs::write(&tracked, "pub fn answer() -> u32 {\n    1\n}\n").map_err(|e| e.to_string())?;
+
+        let run_git = |g_args: &[&str]| -> Result<String, String> {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(g_args)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git {:?} failed: {}",
+                    g_args,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        };
+
+        let _ = run_git(&["init", "-q"])?;
+        let _ = run_git(&["config", "user.email", "mia@interlinked.local"])?;
+        let _ = run_git(&["config", "user.name", "Mia Commit"])?;
+        let _ = run_git(&["add", "."])?;
+        let _ = run_git(&["commit", "-q", "-m", "feat: initial commit"])?;
+
+        fs::write(&tracked, "pub fn answer() -> u32 {\n    42\n}\n").map_err(|e| e.to_string())?;
+        let _ = run_git(&["add", "src/lib.rs"])?;
+
+        let mut hydrated = hydrate_tabbed_workstation_app_with_options(
+            &repo,
+            800,
+            480,
+            GuiTabChoice::Drongo,
+            true,
+            Some(&home),
+        );
+        hydrate_vcs_diff_hunks(&mut hydrated.app, &repo);
+        hydrated.app.set_vcs_chrome(
+            "main",
+            vec!["main".to_string()],
+            vec![],
+            vec![],
+            vec!["src/lib.rs".to_string()],
+        );
+
+        let events = vec![
+            mia_gpu::WindowEvent::Key {
+                code: mia_gpu::KeyCode::Char('c'),
+                pressed: true,
+                modifiers: mia_gpu::ModifiersState::default(),
+            },
+            mia_gpu::WindowEvent::TextInput("feat(vcs): live draft".to_string()),
+            mia_gpu::WindowEvent::Key {
+                code: mia_gpu::KeyCode::Enter,
+                pressed: true,
+                modifiers: mia_gpu::ModifiersState::default(),
+            },
+        ];
+        let _ = mia_gpu::run_headless_window(
+            mia_gpu::WindowConfig {
+                title: "vcs-draft".to_string(),
+                width: 800,
+                height: 480,
+                max_frames: None,
+            },
+            &[events],
+            |batch, presenter, _| hydrated.app.handle_window_step(batch, presenter),
+        );
+
+        let res = crate::commands::gui_cmd::apply_pending_vcs_action(&mut hydrated.app, &repo)
+            .ok_or_else(|| "expected PendingVcsAction::CommitStaged".to_string())??;
+        assert!(res.contains("Git committed"));
+        let log_out = run_git(&["log", "-1", "--pretty=%s"])?;
+        assert_eq!(log_out.trim(), "feat(vcs): live draft");
+        assert!(hydrated.app.vcs_commit_draft.is_empty());
+        assert!(!hydrated.app.vcs_commit_draft_focused);
+        Ok(())
+    }
+
+    #[test]
+    fn creative_export_router_actions_update_projected_view_node() -> Result<(), String> {
+        let mut app = mia_gui::WorkstationApp::new_tabbed([800, 480]);
+        let mut router = mia_gui::WorkstationApp::build_live_dispatch_router();
+        let epoch = router.current_focus_epoch();
+        let principal = interlinked_dispatch::Principal::local_hardware(
+            [0x11; 32],
+            2,
+            interlinked_dispatch::AgentGrantFlags::WRITE_FS,
+        );
+
+        for (route, needle) in [
+            (mia_gui::ROUTE_CREATIVE_EXPORT_PNG, "png"),
+            (mia_gui::ROUTE_CREATIVE_EXPORT_SVG, "svg"),
+            (mia_gui::ROUTE_CREATIVE_EXPORT_DXF, "dxf"),
+        ] {
+            let out = router.dispatch(
+                &mut app,
+                interlinked_dispatch::RouteRequest {
+                    path: route.to_string(),
+                    principal,
+                    focus_epoch: epoch,
+                    payload: JsonValue::Null,
+                },
+            );
+            assert_eq!(out.status, interlinked_dispatch::RouteStatus::Ok);
+            let json = interlinked_dispatch::view_node_to_json(&out.view).to_compact_string();
+            assert!(
+                json.contains("export=") && json.contains(needle),
+                "expected projected view to mention export={needle}, got: {json}"
+            );
+        }
+        Ok(())
+    }
 }

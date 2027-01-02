@@ -447,7 +447,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "collab",
-        description: "Run live post-quantum XQF3 UDP collaborative chat and BLAKE3 chunked file transfer with tamper rejection and Esc kill-switch (loopback-demo | host | send).",
+        description: "Run live post-quantum XQF3 UDP collaborative chat, BLAKE3 chunked file transfer, and SSE ring bridge demos with tamper rejection and Esc kill-switch (loopback-demo | sse-bridge-demo | host | send).",
         flags: &[
             "--bind",
             "--out-dir",
@@ -461,7 +461,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "web-mirror",
-        description: "Serve loopback-only live HTTP/1.1 + Last-Event-ID SSE mirror and /chat of Mia workstation backed by RemotePeer DispatchRouter with DNS-rebinding guards and PM auto-save.",
+        description: "Serve loopback-only live HTTP/1.1 + Last-Event-ID SSE mirror, /chat, and /collab/file{,s} of Mia workstation backed by RemotePeer DispatchRouter with DNS-rebinding guards and PM auto-save.",
         flags: &[
             "--target",
             "--off-root",
@@ -486,8 +486,8 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "creative",
-        description: "Run deterministic SVG Bézier flattening (svg-demo), clean-room IDML package manifest emission (indd-demo), RGBA8 PNG/PPM software rasterization (raster-demo), or 2D parametric CAD sketch solving + ASCII DXF R12 export (cad-dxf-demo).",
-        flags: &["--json"],
+        description: "Run deterministic SVG Bézier flattening (svg-demo), clean-room IDML package manifest emission (indd-demo), RGBA8 PNG/PPM software rasterization (raster-demo), 2D parametric CAD sketch solving + ASCII DXF R12 export (cad-dxf-demo), multi-page PDF COS incremental-update round-trip (pdf-roundtrip-demo), or IDML package round-trip parity verification (idml-roundtrip-demo).",
+        flags: &["--pages", "--json"],
     },
     CommandSpec {
         name: "schema",

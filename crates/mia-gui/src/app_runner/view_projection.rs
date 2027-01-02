@@ -42,6 +42,12 @@ pub const ROUTE_VCS_COMMIT_STAGED: &str = "vcs/commit_staged";
 pub const ROUTE_VCS_NEXT_HUNK: &str = "vcs/next_hunk";
 /// Hardware-local-only route path updating the VCS commit message draft.
 pub const ROUTE_VCS_SET_COMMIT_DRAFT: &str = "vcs/set_commit_draft";
+/// Canonical declarative route path exporting the active `SpaceCreative` canvas as RGBA8 PNG.
+pub const ROUTE_CREATIVE_EXPORT_PNG: &str = "creative/export_png";
+/// Canonical declarative route path exporting the active `SpaceCreative` stroke as SVG.
+pub const ROUTE_CREATIVE_EXPORT_SVG: &str = "creative/export_svg";
+/// Canonical declarative route path exporting the active `SpaceCreative` CAD sketch as DXF R12.
+pub const ROUTE_CREATIVE_EXPORT_DXF: &str = "creative/export_dxf";
 /// Hardware-local-only route path toggling URSDP Live Share.
 pub const ROUTE_SHARE_TOGGLE: &str = "share/toggle";
 /// Hardware-local-only route path triggering the hardware `Esc` kill switch.
@@ -50,7 +56,7 @@ pub const ROUTE_SHARE_KILL_ESC: &str = "share/kill_esc";
 impl WorkstationApp {
     /// Projects the current [`WorkstationApp`] state into a deterministic, platform-agnostic
     /// [`ViewNode::Container`] capturing repo/tab/share chrome, VCS summary, Command Centre PM
-    /// summary, `SpaceCreative` viewport summary, framebuffer `CanvasViewport`, and all 12
+    /// summary, `SpaceCreative` viewport summary, framebuffer `CanvasViewport`, and all 16
     /// declarative [`ViewNode::ActionButton`] routes.
     #[must_use]
     pub fn project_view_node(&self) -> ViewNode {
@@ -79,14 +85,16 @@ impl WorkstationApp {
         } else {
             "dirty"
         };
+        let export_summary = creative.last_export_summary().unwrap_or("none");
         let creative_summary = format!(
-            "SpaceCreative: tool={} origin=({:.1},{:.1},{:.1}) frame={} state={}",
+            "SpaceCreative: tool={} origin=({:.1},{:.1},{:.1}) frame={} state={} export={}",
             creative.active_tool.label(),
             origin.origin.x,
             origin.origin.y,
             origin.origin.z,
             frame_idx,
-            clean_state
+            clean_state,
+            export_summary
         );
         let frame_hash_hex = format!(
             "{:016x}",
@@ -127,12 +135,13 @@ impl WorkstationApp {
     }
 
     /// Builds a declarative [`DispatchRouter<WorkstationApp>`] wired with
-    /// [`WorkstationApp::project_view_node`] and all 14 workstation routes.
+    /// [`WorkstationApp::project_view_node`] and all 17 workstation routes.
     ///
     /// - Collaborative routes (`tab/*`, `command/capture_idea`, `command/promote_idea`,
-    ///   `vcs/toggle_stage`, `vcs/next_hunk`) accept `HardwareLocal` or authorized `RemotePeer`
-    ///   principals carrying [`AgentGrantFlags::WRITE_FS`] and `autonomy_level >= 1`, and are
-    ///   blocked automatically when the router or hardware `Esc` kill switch is revoked.
+    ///   `vcs/toggle_stage`, `vcs/next_hunk`, `creative/export_*`) accept `HardwareLocal` or
+    ///   authorized `RemotePeer` principals carrying [`AgentGrantFlags::WRITE_FS`] and
+    ///   `autonomy_level >= 1`, and are blocked automatically when the router or hardware `Esc`
+    ///   kill switch is revoked.
     /// - `vcs/commit_staged`, `vcs/set_commit_draft`, `share/toggle`, and `share/kill_esc`
     ///   require `HardwareLocal` authority.
     #[must_use]
@@ -173,6 +182,21 @@ impl WorkstationApp {
             hardware_only,
             handle_vcs_set_commit_draft,
         );
+        router.register(
+            ROUTE_CREATIVE_EXPORT_PNG,
+            collab_policy,
+            handle_creative_export_png,
+        );
+        router.register(
+            ROUTE_CREATIVE_EXPORT_SVG,
+            collab_policy,
+            handle_creative_export_svg,
+        );
+        router.register(
+            ROUTE_CREATIVE_EXPORT_DXF,
+            collab_policy,
+            handle_creative_export_dxf,
+        );
         router.register(ROUTE_SHARE_TOGGLE, hardware_only, handle_share_toggle);
         router.register(ROUTE_SHARE_KILL_ESC, hardware_only, handle_share_kill_esc);
         router
@@ -203,7 +227,7 @@ const fn share_badge_spec(app: &WorkstationApp) -> (&'static str, &'static str) 
 }
 
 fn build_action_buttons_container() -> ViewNode {
-    const ACTIONS: [(&str, &str); 13] = [
+    const ACTIONS: [(&str, &str); 16] = [
         ("1: Code", ROUTE_TAB_CODE),
         ("2: Drongo", ROUTE_TAB_DRONGO),
         ("3: Agent", ROUTE_TAB_AGENT),
@@ -217,6 +241,9 @@ fn build_action_buttons_container() -> ViewNode {
         ("Toggle Share", ROUTE_SHARE_TOGGLE),
         ("Kill Share (Esc)", ROUTE_SHARE_KILL_ESC),
         ("Next Diff Hunk", ROUTE_VCS_NEXT_HUNK),
+        ("Export PNG", ROUTE_CREATIVE_EXPORT_PNG),
+        ("Export SVG", ROUTE_CREATIVE_EXPORT_SVG),
+        ("Export DXF", ROUTE_CREATIVE_EXPORT_DXF),
     ];
     let children = ACTIONS
         .iter()
@@ -419,6 +446,37 @@ fn handle_vcs_set_commit_draft(
     ))
 }
 
+fn export_creative_routed(
+    app: &mut WorkstationApp,
+    req: &RouteRequest,
+    kind: crate::space_creative::CreativeExportKind,
+) -> Result<String, String> {
+    guard_remote_not_revoked(app, req)?;
+    let artifact = app.trigger_creative_export(kind)?;
+    Ok(format!("exported {}", artifact.summary))
+}
+
+fn handle_creative_export_png(
+    app: &mut WorkstationApp,
+    req: &RouteRequest,
+) -> Result<String, String> {
+    export_creative_routed(app, req, crate::space_creative::CreativeExportKind::Png)
+}
+
+fn handle_creative_export_svg(
+    app: &mut WorkstationApp,
+    req: &RouteRequest,
+) -> Result<String, String> {
+    export_creative_routed(app, req, crate::space_creative::CreativeExportKind::Svg)
+}
+
+fn handle_creative_export_dxf(
+    app: &mut WorkstationApp,
+    req: &RouteRequest,
+) -> Result<String, String> {
+    export_creative_routed(app, req, crate::space_creative::CreativeExportKind::Dxf)
+}
+
 fn handle_share_toggle(app: &mut WorkstationApp, _req: &RouteRequest) -> Result<String, String> {
     let active = app.toggle_live_share();
     if active {
@@ -519,7 +577,7 @@ mod tests {
         let mut router = WorkstationApp::build_live_dispatch_router();
         let epoch = router.advance_focus_epoch();
 
-        assert_eq!(router.route_paths().len(), 14);
+        assert_eq!(router.route_paths().len(), 17);
         assert!(!app.is_pm_dirty());
 
         let remote = remote_principal(2, AgentGrantFlags::WRITE_FS);
@@ -882,5 +940,69 @@ mod tests {
         );
         assert_eq!(draft_out.status, RouteStatus::Ok);
         assert_eq!(app.vcs_commit_draft, "chore: draft key");
+    }
+
+    #[test]
+    fn creative_export_routes_emit_artifacts_and_update_projected_summary() {
+        use crate::space_creative::CreativeExportKind;
+
+        let mut app = WorkstationApp::new_tabbed([1024, 600]);
+        let mut router = WorkstationApp::build_live_dispatch_router();
+        let epoch = router.advance_focus_epoch();
+        let remote = remote_principal(2, AgentGrantFlags::WRITE_FS);
+
+        let initial_html = app.render_html_snapshot();
+        assert!(initial_html.contains("export=none"));
+        assert!(initial_html.contains("data-il-route=\"creative/export_png\""));
+        assert!(initial_html.contains("data-il-route=\"creative/export_svg\""));
+        assert!(initial_html.contains("data-il-route=\"creative/export_dxf\""));
+
+        let routes = [
+            (ROUTE_CREATIVE_EXPORT_PNG, CreativeExportKind::Png, "PNG "),
+            (ROUTE_CREATIVE_EXPORT_SVG, CreativeExportKind::Svg, "SVG "),
+            (
+                ROUTE_CREATIVE_EXPORT_DXF,
+                CreativeExportKind::Dxf,
+                "DXF R12",
+            ),
+        ];
+        for (route, kind, needle) in routes {
+            let out = router.dispatch(
+                &mut app,
+                RouteRequest {
+                    path: route.to_owned(),
+                    principal: remote,
+                    focus_epoch: epoch,
+                    payload: JsonValue::Null,
+                },
+            );
+            assert_eq!(out.status, RouteStatus::Ok);
+            let art = app.take_last_creative_export();
+            assert_eq!(art.as_ref().map(|a| a.kind), Some(kind));
+            let json = view_node_to_json(&out.view).to_compact_string();
+            assert!(json.contains(&format!("export={needle}")));
+        }
+
+        // Hardware Esc revocation blocks remote creative exports.
+        let local = local_principal(0, AgentGrantFlags::NONE);
+        let _ = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_SHARE_KILL_ESC.to_owned(),
+                principal: local,
+                focus_epoch: epoch,
+                payload: JsonValue::Null,
+            },
+        );
+        let blocked = router.dispatch(
+            &mut app,
+            RouteRequest {
+                path: ROUTE_CREATIVE_EXPORT_PNG.to_owned(),
+                principal: remote,
+                focus_epoch: epoch,
+                payload: JsonValue::Null,
+            },
+        );
+        assert!(matches!(blocked.status, RouteStatus::DeniedPolicy(_)));
     }
 }

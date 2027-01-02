@@ -15,11 +15,12 @@ use std::time::Duration;
 
 use interlinked_core::json::{JsonValue, parse_json};
 use interlinked_dispatch::{
-    DispatchRouter, Principal, RouteOutcome, RouteRequest, RouteStatus, SseChatMessage,
-    SseEventKind, SseEventRecord, SseEventRing, ViewNode, render_view_html, view_node_to_json,
+    DispatchRouter, MAX_SSE_FILE_HISTORY, Principal, RouteOutcome, RouteRequest, RouteStatus,
+    SseChatMessage, SseCollabFileEvent, SseEventKind, SseEventRecord, SseEventRing, ViewNode,
+    render_view_html, view_node_to_json,
 };
 use interlinked_model::FocusEpoch;
-use interlinked_surface_proto::HostKillSwitch;
+use interlinked_surface_proto::{CollabEvent, HostKillSwitch};
 
 use crate::AdapterError;
 
@@ -246,6 +247,76 @@ impl<M: Send + 'static> DualPlaceWebBridge<M> {
         Ok(ring.recent_chat(limit))
     }
 
+    /// Returns up to `limit` most recent collaborative file-transfer events in chronological order.
+    pub fn recent_collab_files(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SseCollabFileEvent>, AdapterError> {
+        let ring = self
+            .event_ring
+            .lock()
+            .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+        Ok(ring.recent_file_events(limit))
+    }
+
+    /// Records a sanitized remote chat message (`is_local = false`) into the SSE event ring,
+    /// rejecting when the hardware kill-switch is latched.
+    pub(crate) fn post_remote_chat(
+        &self,
+        sender: &str,
+        text: &str,
+    ) -> Result<SseChatMessage, AdapterError> {
+        if self.is_kill_switch_revoked() {
+            return Err(AdapterError::KillSwitchRevoked);
+        }
+        let mut ring = self
+            .event_ring
+            .lock()
+            .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+        let (_record, message) = ring
+            .push_chat(sender, text, false)
+            .map_err(|err| AdapterError::WebBridge(err.to_string()))?;
+        Ok(message)
+    }
+
+    /// Maps a [`CollabEvent`] from the PQ collaborative session state machine into the live
+    /// loopback [`SseEventRing`], emitting `event: chat`, `event: collab_file`, or
+    /// `event: revoked`.
+    pub fn ingest_collab_event(
+        &self,
+        event: &CollabEvent,
+        filename_hint: Option<&str>,
+        blake3_hex: Option<&str>,
+        total_chunks: u32,
+    ) -> Result<Option<SseEventRecord>, AdapterError> {
+        let revoked_epoch = self
+            .kill_switch
+            .lock()
+            .map(|ks| ks.revoked_epoch())
+            .unwrap_or(1);
+        let mut ring = self
+            .event_ring
+            .lock()
+            .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+        map_collab_event_into_ring(
+            &mut ring,
+            event,
+            filename_hint,
+            blake3_hex,
+            total_chunks,
+            revoked_epoch,
+        )
+    }
+
+    /// Appends a [`SseEventKind::KillSwitchRevoked`] notice carrying `epoch` into the SSE ring.
+    pub fn record_kill_switch_event(&self, epoch: u64) -> Result<SseEventRecord, AdapterError> {
+        let mut ring = self
+            .event_ring
+            .lock()
+            .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
+        Ok(ring.push_kill_switch_revoked(epoch))
+    }
+
     /// Returns the most recently assigned monotonic SSE event ID.
     pub fn latest_event_id(&self) -> Result<u64, AdapterError> {
         let ring = self
@@ -272,13 +343,7 @@ impl<M: Send + 'static> DualPlaceWebBridge<M> {
                 .map_err(|_| AdapterError::WebBridge("bridge state mutex poisoned".to_string()))?;
             guard.1.trigger_kill_switch();
         }
-        {
-            let mut ring = self
-                .event_ring
-                .lock()
-                .map_err(|_| AdapterError::WebBridge("event ring mutex poisoned".to_string()))?;
-            let _ = ring.push_kill_switch_revoked(epoch);
-        }
+        let _ = self.record_kill_switch_event(epoch)?;
         Ok(epoch)
     }
 
@@ -518,6 +583,7 @@ fn route_http_request<M>(req: &ParsedHttpRequest, ctx: &BridgeContext<M>) -> Htt
         ("GET", "/") => render_get_view(&ctx.state, GetKind::Html),
         ("GET", "/view.json") => render_get_view(&ctx.state, GetKind::Json),
         ("GET", "/events") => render_get_events(req, &ctx.state, &ctx.event_ring),
+        ("GET", "/collab/files") => render_get_collab_files(&ctx.event_ring),
         ("POST", "/chat") => handle_post_chat(&req.body, &ctx.kill_switch, &ctx.event_ring),
         ("POST", "/dispatch") => handle_post_dispatch(&req.body, ctx),
         ("POST", p) if p.starts_with("/action/") => {
@@ -526,6 +592,126 @@ fn route_http_request<M>(req: &ParsedHttpRequest, ctx: &BridgeContext<M>) -> Htt
         }
         _ => HttpResponse::error_json("404 Not Found", "route not found"),
     }
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn map_collab_event_into_ring(
+    ring: &mut SseEventRing,
+    event: &CollabEvent,
+    filename_hint: Option<&str>,
+    blake3_hex: Option<&str>,
+    total_chunks: u32,
+    revoked_epoch: u64,
+) -> Result<Option<SseEventRecord>, AdapterError> {
+    let hint = filename_hint.unwrap_or("");
+    let digest = blake3_hex.unwrap_or("");
+    match event {
+        CollabEvent::ChatRecorded { seq, channel } => {
+            let (rec, _msg) = ring
+                .push_chat(channel, &format!("collab-seq-{seq}"), false)
+                .map_err(|err| AdapterError::WebBridge(err.to_string()))?;
+            Ok(Some(rec))
+        }
+        CollabEvent::FileAccepted {
+            transfer_id,
+            filename,
+        } => {
+            let (rec, _ev) = ring
+                .push_collab_file_event(
+                    *transfer_id,
+                    "offered",
+                    filename,
+                    0,
+                    0,
+                    total_chunks,
+                    digest,
+                    false,
+                )
+                .map_err(|err| AdapterError::WebBridge(err.to_string()))?;
+            Ok(Some(rec))
+        }
+        CollabEvent::FileChunkAccepted {
+            transfer_id,
+            next_chunk_index,
+        } => {
+            let (rec, _ev) = ring
+                .push_collab_file_event(
+                    *transfer_id,
+                    "chunk",
+                    hint,
+                    0,
+                    *next_chunk_index,
+                    total_chunks,
+                    digest,
+                    false,
+                )
+                .map_err(|err| AdapterError::WebBridge(err.to_string()))?;
+            Ok(Some(rec))
+        }
+        CollabEvent::FileCompleted {
+            transfer_id,
+            filename,
+            total_bytes,
+            root_blake3,
+        } => {
+            let computed = if digest.is_empty() {
+                hex_encode_lower(root_blake3)
+            } else {
+                digest.to_string()
+            };
+            let (rec, _ev) = ring
+                .push_collab_file_event(
+                    *transfer_id,
+                    "completed",
+                    filename,
+                    *total_bytes,
+                    total_chunks,
+                    total_chunks,
+                    &computed,
+                    true,
+                )
+                .map_err(|err| AdapterError::WebBridge(err.to_string()))?;
+            Ok(Some(rec))
+        }
+        CollabEvent::FileAckReceived(ack) => {
+            let (rec, _ev) = ring
+                .push_collab_file_event(
+                    ack.transfer_id,
+                    "ack",
+                    hint,
+                    0,
+                    ack.next_chunk_index,
+                    total_chunks,
+                    digest,
+                    ack.verified_root,
+                )
+                .map_err(|err| AdapterError::WebBridge(err.to_string()))?;
+            Ok(Some(rec))
+        }
+        CollabEvent::RejectedByKillSwitch => Ok(Some(ring.push_kill_switch_revoked(revoked_epoch))),
+    }
+}
+
+fn render_get_collab_files(event_ring: &Arc<Mutex<SseEventRing>>) -> HttpResponse {
+    let files = match event_ring.lock() {
+        Ok(ring) => ring.recent_file_events(MAX_SSE_FILE_HISTORY),
+        Err(_) => {
+            return HttpResponse::error_json("500 Internal Server Error", "event ring poisoned");
+        }
+    };
+    let items: Vec<JsonValue> = files.iter().map(SseCollabFileEvent::to_json).collect();
+    let mut map = BTreeMap::new();
+    map.insert("files".to_string(), JsonValue::Array(items));
+    HttpResponse::json("200 OK", JsonValue::Object(map).to_compact_string())
 }
 
 enum GetKind {

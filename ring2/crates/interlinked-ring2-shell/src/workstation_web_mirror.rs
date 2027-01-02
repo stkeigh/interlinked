@@ -10,10 +10,14 @@ use std::sync::{Arc, Mutex};
 
 use interlinked_core::json::JsonValue;
 use interlinked_dispatch::{
-    AgentGrantFlags, InputOrigin, Principal, RouteOutcome, RouteStatus, SseChatMessage, ViewNode,
-    render_view_document_html,
+    AgentGrantFlags, InputOrigin, Principal, RouteOutcome, RouteStatus, SseChatMessage,
+    SseCollabFileEvent, SseEventRecord, ViewNode, render_view_document_html,
 };
-use interlinked_platform_adapters::{AdapterError, DualPlaceWebBridge, WebBridgeConfig};
+use interlinked_platform_adapters::{
+    AdapterError, DualPlaceWebBridge, PqCollabBridgeReport, WebBridgeConfig,
+    run_pq_collab_loopback_into_bridge,
+};
+use interlinked_surface_proto::CollabEvent;
 use mia_gui::WorkstationApp;
 use mia_gui::app_runner::view_projection::ROUTE_SHARE_KILL_ESC;
 
@@ -132,6 +136,38 @@ impl LiveWorkstationWebMirror {
     /// Returns up to `limit` most recent chat messages in chronological order.
     pub fn recent_chat(&self, limit: usize) -> Result<Vec<SseChatMessage>, AdapterError> {
         self.bridge.recent_chat(limit)
+    }
+
+    /// Maps a [`CollabEvent`] into the mirror's live loopback SSE event ring.
+    pub fn ingest_collab_event(
+        &self,
+        event: &CollabEvent,
+        filename_hint: Option<&str>,
+        blake3_hex: Option<&str>,
+        total_chunks: u32,
+    ) -> Result<Option<SseEventRecord>, AdapterError> {
+        self.bridge
+            .ingest_collab_event(event, filename_hint, blake3_hex, total_chunks)
+    }
+
+    /// Returns up to `limit` most recent collaborative file-transfer events in chronological order.
+    pub fn recent_collab_files(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SseCollabFileEvent>, AdapterError> {
+        self.bridge.recent_collab_files(limit)
+    }
+
+    /// Runs a live loopback PQ UDP (`XQF2 -> XQF3`) chat and chunked BLAKE3 file transfer into
+    /// this mirror's SSE event ring and returns the telemetry report.
+    pub fn bridge_pq_collab_loopback(
+        &self,
+        channel: &str,
+        message: &str,
+        filename: &str,
+        payload: &[u8],
+    ) -> Result<PqCollabBridgeReport, AdapterError> {
+        run_pq_collab_loopback_into_bridge(&self.bridge, channel, message, filename, payload)
     }
 
     /// Stops the live loopback web bridge worker thread cleanly.
@@ -486,6 +522,102 @@ mod tests {
         assert_local_and_remote_chat_recorded(&mirror, addr)?;
         let before_kill_id = assert_last_event_id_replay_and_origin_guard(addr)?;
         assert_kill_switch_revokes_remote_chat_and_emits_sse(&mirror, addr, before_kill_id)?;
+
+        mirror.stop();
+        Ok(())
+    }
+
+    fn assert_collab_mirror_endpoints(
+        mirror: &LiveWorkstationWebMirror,
+        addr: SocketAddr,
+        expected_hex: &str,
+    ) -> TestResult {
+        let files = mirror.recent_collab_files(16)?;
+        assert!(files.len() >= 3);
+        assert_eq!(files[0].stage, "offered");
+        assert!(files.iter().any(|f| f.stage == "chunk"));
+        let last_file = files
+            .last()
+            .ok_or_else(|| AdapterError::WebBridge("missing completed collab file".to_string()))?;
+        assert_eq!(last_file.stage, "completed");
+        assert!(last_file.verified_root);
+        assert_eq!(last_file.blake3_hex, expected_hex);
+
+        let (h_sse, body_sse) = http_get(addr, "/events")?;
+        assert!(h_sse.starts_with("HTTP/1.1 200 OK"));
+        assert!(body_sse.contains("event: chat\n"));
+        assert!(body_sse.contains("pq udp verified chat"));
+        assert!(body_sse.contains("event: collab_file\n"));
+        assert!(body_sse.contains(expected_hex));
+
+        let (h_replay, body_replay) = http_get_with_last_event_id(addr, 1)?;
+        assert!(h_replay.starts_with("HTTP/1.1 200 OK"));
+        assert!(body_replay.contains("event: chat\n"));
+        assert!(body_replay.contains("event: collab_file\n"));
+        assert!(!body_replay.contains("event: view\n"));
+
+        let (h_files, body_files) = http_get(addr, "/collab/files")?;
+        assert!(h_files.starts_with("HTTP/1.1 200 OK"));
+        let parsed = parse_json(&body_files)
+            .map_err(|err| AdapterError::WebBridge(format!("invalid /collab/files: {err}")))?;
+        let arr = parsed
+            .get("files")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| AdapterError::WebBridge("missing files array".to_string()))?;
+        assert_eq!(arr.len(), files.len());
+        Ok(())
+    }
+
+    #[test]
+    fn live_workstation_web_mirror_bridges_pq_collab_sse_and_enforces_kill_switch() -> TestResult {
+        use std::time::Instant;
+
+        use interlinked_platform_adapters::{
+            PqCollabBridgeState, build_bridge_collab_session, ingest_pq_collab_frame,
+        };
+        use interlinked_surface_proto::{CollabSenderController, seal_collab_frame};
+
+        let mut mirror = LiveWorkstationWebMirror::start(TEST_WIDTH, TEST_HEIGHT, REMOTE_PEER_KEY)?;
+        let addr = mirror.addr();
+        let payload: Vec<u8> = (0..9_000usize)
+            .map(|i| ((i * 17 + 11) % 251) as u8)
+            .collect();
+
+        let report = mirror.bridge_pq_collab_loopback(
+            "collab-room",
+            "pq udp verified chat",
+            "release.bin",
+            &payload,
+        )?;
+        assert_eq!(report.chat_events, 1);
+        assert!(report.file_events >= 3);
+        assert_eq!(report.verified_files, 1);
+        assert_eq!(report.blake3_hex.len(), 64);
+        assert!(report.datagrams_sent >= 10);
+        assert!(report.post_revoke_rejected);
+
+        assert_collab_mirror_endpoints(&mirror, addr, &report.blake3_hex)?;
+
+        // Trigger hardware Esc kill-switch and verify subsequent PQ collab frames fail closed.
+        let epoch = mirror.trigger_esc_kill_switch();
+        assert!(epoch >= 1);
+        let session_key = [0xD1; 32];
+        let peer_id = [0xD2; 32];
+        let mut state = PqCollabBridgeState::with_initial_epoch([0xD3; 32], 1);
+        let mut sender = CollabSenderController::new(peer_id);
+        let blocked = sender.build_chat(1_000, "collab-room", "after-esc-blocked")?;
+        let mut sealer = build_bridge_collab_session(&session_key);
+        let sealed = seal_collab_frame(&blocked, &mut sealer, Instant::now())?;
+        let (ev, reply) =
+            ingest_pq_collab_frame(&mirror.bridge, &mut state, &sealed, &session_key, &peer_id)?;
+        assert_eq!(ev, CollabEvent::RejectedByKillSwitch);
+        assert!(reply.is_none());
+        assert!(
+            !mirror
+                .recent_chat(10)?
+                .iter()
+                .any(|m| m.text == "after-esc-blocked")
+        );
 
         mirror.stop();
         Ok(())

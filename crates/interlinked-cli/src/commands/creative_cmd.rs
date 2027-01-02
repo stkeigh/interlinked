@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! `interlinked creative` — Deterministic vector SVG flattening (`svg-demo`), clean-room
 //! IDML package manifest emission (`indd-demo`), RGBA8 PNG/PPM rasterization (`raster-demo`),
-//! and 2D parametric CAD sketch solving + ASCII DXF R12 export (`cad-dxf-demo`).
+//! 2D parametric CAD sketch solving + ASCII DXF R12 export (`cad-dxf-demo`), multi-page PDF COS
+//! incremental-update round-trip (`pdf-roundtrip-demo`), and IDML package round-trip
+//! (`idml-roundtrip-demo`).
 
 use std::collections::BTreeMap;
 
@@ -11,15 +13,18 @@ use interlinked_cad_solve::{
 };
 use interlinked_codec_indd::{
     IDML_CLEAN_MIMETYPE, InddEndian, InddLimits, InddObjectRecord, build_synthetic_indd,
-    emit_idml_package_manifest, parse_indd_bytes,
+    emit_idml_package_manifest, parse_indd_bytes, roundtrip_idml_package,
 };
 use interlinked_core::json::JsonValue;
+use interlinked_creative_core::pdf_cos::{CosObj, append_incremental_update};
 use interlinked_creative_core::{
-    MAX_SVG_PATH_COMMANDS, RgbaImage, emit_svg_document_from_quads, encode_png_rgba8,
-    encode_ppm_p6, flatten_svg_path_to_quads, parse_svg_path_bounded, verify_png_chunks,
+    MAX_PDF_PAGES, MAX_SVG_PATH_COMMANDS, PdfPageSpec, RgbaImage, build_multipage_pdf_cos,
+    emit_svg_document_from_quads, encode_png_rgba8, encode_ppm_p6, flatten_svg_path_to_quads,
+    parse_multipage_pdf_cos, parse_svg_path_bounded, verify_png_chunks,
 };
+use interlinked_crypto::blake3_hash;
 
-use super::{fail_err, fail_usage};
+use super::{fail_err, fail_usage, next_flag_val};
 
 const SAMPLE_SVG_PATH: &str = "M 10,10 L 90,10 Q 110,40 90,70 C 70,100 30,100 10,70 Z";
 const SAMPLE_SVG_WIDTH: u32 = 120;
@@ -48,12 +53,38 @@ enum CreativeSubcmd {
     Indd,
     Raster,
     CadDxf,
+    PdfRoundtrip { pages: usize },
+    IdmlRoundtrip,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CreativeCliArgs {
     subcmd: CreativeSubcmd,
     as_json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PdfRoundtripDemoReport {
+    requested_pages: usize,
+    parsed_pages: usize,
+    base_bytes: usize,
+    updated_bytes: usize,
+    xref_count: usize,
+    text_lines_verified: usize,
+    media_box_ok: bool,
+    prefix_preserved: bool,
+    blake3_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IdmlRoundtripDemoReport {
+    mimetype: String,
+    story_count: usize,
+    paragraph_count: usize,
+    entry_count: usize,
+    byte_identical: bool,
+    manifest_bytes: usize,
+    blake3_hex: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,34 +140,53 @@ pub(crate) fn cmd_creative(args: &[String]) -> i32 {
         CreativeSubcmd::Indd => execute_indd_demo(parsed.as_json),
         CreativeSubcmd::Raster => execute_raster_demo(parsed.as_json),
         CreativeSubcmd::CadDxf => execute_cad_dxf_demo(parsed.as_json),
+        CreativeSubcmd::PdfRoundtrip { pages } => execute_pdf_roundtrip_demo(pages, parsed.as_json),
+        CreativeSubcmd::IdmlRoundtrip => execute_idml_roundtrip_demo(parsed.as_json),
     }
 }
 
 fn parse_creative_args(args: &[String]) -> Result<CreativeCliArgs, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
-            "creative requires subcommand: svg-demo | indd-demo | raster-demo | cad-dxf-demo"
+            "creative requires subcommand: svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo"
                 .to_string(),
         );
     };
+    let mut pages = 3usize;
+    let mut as_json = false;
+    let allow_pages = sub == "pdf-roundtrip-demo";
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => as_json = true,
+            "--pages" if allow_pages => {
+                let raw = next_flag_val(rest, &mut i, "--pages")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| (1..=MAX_PDF_PAGES).contains(&n))
+                    .ok_or_else(|| {
+                        format!("invalid --pages '{raw}' (expected 1..={MAX_PDF_PAGES})")
+                    })?;
+                pages = parsed;
+            }
+            other => return Err(format!("unknown option '{other}' for creative {sub}")),
+        }
+        i += 1;
+    }
     let subcmd = match sub.as_str() {
         "svg-demo" => CreativeSubcmd::Svg,
         "indd-demo" => CreativeSubcmd::Indd,
         "raster-demo" => CreativeSubcmd::Raster,
         "cad-dxf-demo" => CreativeSubcmd::CadDxf,
+        "pdf-roundtrip-demo" => CreativeSubcmd::PdfRoundtrip { pages },
+        "idml-roundtrip-demo" => CreativeSubcmd::IdmlRoundtrip,
         other => {
             return Err(format!(
-                "unknown creative subcommand '{other}' (expected svg-demo | indd-demo | raster-demo | cad-dxf-demo)"
+                "unknown creative subcommand '{other}' (expected svg-demo | indd-demo | raster-demo | cad-dxf-demo | pdf-roundtrip-demo | idml-roundtrip-demo)"
             ));
         }
     };
-    let mut as_json = false;
-    for flag in rest {
-        match flag.as_str() {
-            "--json" => as_json = true,
-            other => return Err(format!("unknown option '{other}' for creative {sub}")),
-        }
-    }
     Ok(CreativeCliArgs { subcmd, as_json })
 }
 
@@ -469,6 +519,210 @@ fn execute_cad_dxf_demo(as_json: bool) -> i32 {
     0
 }
 
+fn build_pdf_roundtrip_demo_report(pages: usize) -> Result<PdfRoundtripDemoReport, String> {
+    let specs: Vec<PdfPageSpec> = (0..pages)
+        .map(|idx| {
+            let num = idx + 1;
+            PdfPageSpec {
+                width_pt: 612.0,
+                height_pt: 792.0,
+                title: format!("Interlinked Page {num}"),
+                text_lines: vec![
+                    format!("Page {num}/{pages} (Sovereign Forge COS round-trip)"),
+                    "Escaped chars: (paren) \\ backslash [ok]".to_string(),
+                ],
+            }
+        })
+        .collect();
+
+    let base = build_multipage_pdf_cos(&specs).map_err(|e| e.to_string())?;
+    let mut info_dict = BTreeMap::new();
+    info_dict.insert("Producer".to_string(), CosObj::Str(b"interlinked".to_vec()));
+    info_dict.insert("PagesVerified".to_string(), CosObj::Int(pages as i64));
+    let updated = append_incremental_update(&base, &[(900, 0, CosObj::Dict(info_dict))]);
+    let prefix_preserved = updated.starts_with(&base);
+
+    let parsed = parse_multipage_pdf_cos(&updated).map_err(|e| e.to_string())?;
+    let mut media_box_ok = parsed.pages.len() == pages;
+    let mut text_lines_verified = 0usize;
+    for (spec, page) in specs.iter().zip(parsed.pages.iter()) {
+        if page.media_box != [0.0, 0.0, spec.width_pt, spec.height_pt] {
+            media_box_ok = false;
+        }
+        for line in &spec.text_lines {
+            if page.extracted_text.iter().any(|t| t == line) {
+                text_lines_verified = text_lines_verified.saturating_add(1);
+            }
+        }
+    }
+
+    let digest = blake3_hash(&updated);
+    let blake3_hex = hex_encode_32(&digest);
+    Ok(PdfRoundtripDemoReport {
+        requested_pages: pages,
+        parsed_pages: parsed.page_count,
+        base_bytes: base.len(),
+        updated_bytes: updated.len(),
+        xref_count: parsed.xref_count,
+        text_lines_verified,
+        media_box_ok,
+        prefix_preserved,
+        blake3_hex,
+    })
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn pdf_roundtrip_demo_to_json(report: &PdfRoundtripDemoReport) -> JsonValue {
+    j_obj([
+        ("ok", JsonValue::Bool(true)),
+        (
+            "subcommand",
+            JsonValue::Str("pdf-roundtrip-demo".to_string()),
+        ),
+        ("requestedPages", j_usize(report.requested_pages)),
+        ("parsedPages", j_usize(report.parsed_pages)),
+        ("baseBytes", j_usize(report.base_bytes)),
+        ("updatedBytes", j_usize(report.updated_bytes)),
+        ("xrefCount", j_usize(report.xref_count)),
+        ("textLinesVerified", j_usize(report.text_lines_verified)),
+        ("mediaBoxOk", JsonValue::Bool(report.media_box_ok)),
+        ("prefixPreserved", JsonValue::Bool(report.prefix_preserved)),
+        ("blake3", JsonValue::Str(report.blake3_hex.clone())),
+    ])
+}
+
+fn execute_pdf_roundtrip_demo(pages: usize, as_json: bool) -> i32 {
+    let report = match build_pdf_roundtrip_demo_report(pages) {
+        Ok(r) => r,
+        Err(msg) => return fail_err(&msg),
+    };
+    if as_json {
+        println!(
+            "{}",
+            pdf_roundtrip_demo_to_json(&report)
+                .to_pretty_string()
+                .trim_end()
+        );
+    } else {
+        println!(
+            "creative pdf-roundtrip-demo: pages={}/{} | base={} B | updated={} B | xref_count={} | text_lines={} | media_box_ok={} | prefix_preserved={} | blake3={}",
+            report.parsed_pages,
+            report.requested_pages,
+            report.base_bytes,
+            report.updated_bytes,
+            report.xref_count,
+            report.text_lines_verified,
+            report.media_box_ok,
+            report.prefix_preserved,
+            report.blake3_hex
+        );
+    }
+    0
+}
+
+fn build_idml_roundtrip_demo_report() -> Result<IdmlRoundtripDemoReport, String> {
+    let objects = vec![
+        InddObjectRecord {
+            object_id: 1,
+            class_id: 0x0101,
+            payload: b"spread-01".to_vec(),
+        },
+        InddObjectRecord {
+            object_id: 2,
+            class_id: 0x0202,
+            payload: b"story-02".to_vec(),
+        },
+    ];
+    let bytes =
+        build_synthetic_indd(InddEndian::Little, 2, 7, &objects).map_err(|e| e.to_string())?;
+    let doc = parse_indd_bytes(&bytes, &InddLimits::default()).map_err(|e| e.to_string())?;
+
+    let p1 = [
+        "Interlinked IDML & XML <round-trip> \"parity\" 'verified'",
+        "Deterministic manifest ordering across re-emission",
+    ];
+    let p2 = ["Colophon story for Sovereign Forge Wave V"];
+    let stories: [(&str, &[&str]); 2] = [("u1-intro", &p1), ("u2-colophon", &p2)];
+
+    let (emitted, parsed, reemitted) =
+        roundtrip_idml_package(&doc, &stories).map_err(|e| e.to_string())?;
+    let byte_identical = emitted == reemitted;
+    let paragraph_count: usize = parsed.stories.iter().map(|s| s.paragraphs.len()).sum();
+    let mut hasher_buf = Vec::new();
+    let mut manifest_bytes = 0usize;
+    for (k, v) in &emitted {
+        manifest_bytes = manifest_bytes.saturating_add(v.len());
+        hasher_buf.extend_from_slice(k.as_bytes());
+        hasher_buf.push(0);
+        hasher_buf.extend_from_slice(v.as_bytes());
+        hasher_buf.push(0);
+    }
+    let blake3_hex = hex_encode_32(&blake3_hash(&hasher_buf));
+
+    Ok(IdmlRoundtripDemoReport {
+        mimetype: parsed.mimetype,
+        story_count: parsed.stories.len(),
+        paragraph_count,
+        entry_count: emitted.len(),
+        byte_identical,
+        manifest_bytes,
+        blake3_hex,
+    })
+}
+
+fn idml_roundtrip_demo_to_json(report: &IdmlRoundtripDemoReport) -> JsonValue {
+    j_obj([
+        ("ok", JsonValue::Bool(true)),
+        (
+            "subcommand",
+            JsonValue::Str("idml-roundtrip-demo".to_string()),
+        ),
+        ("mimetype", JsonValue::Str(report.mimetype.clone())),
+        ("storyCount", j_usize(report.story_count)),
+        ("paragraphCount", j_usize(report.paragraph_count)),
+        ("entryCount", j_usize(report.entry_count)),
+        ("byteIdentical", JsonValue::Bool(report.byte_identical)),
+        ("manifestBytes", j_usize(report.manifest_bytes)),
+        ("blake3", JsonValue::Str(report.blake3_hex.clone())),
+    ])
+}
+
+fn execute_idml_roundtrip_demo(as_json: bool) -> i32 {
+    let report = match build_idml_roundtrip_demo_report() {
+        Ok(r) => r,
+        Err(msg) => return fail_err(&msg),
+    };
+    if as_json {
+        println!(
+            "{}",
+            idml_roundtrip_demo_to_json(&report)
+                .to_pretty_string()
+                .trim_end()
+        );
+    } else {
+        println!(
+            "creative idml-roundtrip-demo: mimetype={} | stories={} | paragraphs={} | entries={} | byte_identical={} | bytes={} | blake3={}",
+            report.mimetype,
+            report.story_count,
+            report.paragraph_count,
+            report.entry_count,
+            report.byte_identical,
+            report.manifest_bytes,
+            report.blake3_hex
+        );
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +867,57 @@ mod tests {
 
         assert_eq!(cmd_creative(&s(&["cad-dxf-demo"])), 0);
         assert_eq!(cmd_creative(&s(&["cad-dxf-demo", "--json"])), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn creative_pdf_roundtrip_demo_passes_in_human_and_json_modes() -> Result<(), String> {
+        let pdf = build_pdf_roundtrip_demo_report(4)?;
+        assert_eq!(pdf.requested_pages, 4);
+        assert_eq!(pdf.parsed_pages, 4);
+        assert!(pdf.xref_count >= 2);
+        assert_eq!(pdf.text_lines_verified, 8);
+        assert!(pdf.media_box_ok);
+        assert!(pdf.prefix_preserved);
+        assert_eq!(pdf.blake3_hex.len(), 64);
+
+        let pdf_json = pdf_roundtrip_demo_to_json(&pdf);
+        assert_eq!(pdf_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            pdf_json.get("subcommand").and_then(JsonValue::as_str),
+            Some("pdf-roundtrip-demo")
+        );
+        assert_eq!(
+            pdf_json.get("parsedPages").and_then(JsonValue::as_i64),
+            Some(4)
+        );
+        assert_eq!(cmd_creative(&s(&["pdf-roundtrip-demo"])), 0);
+        assert_eq!(
+            cmd_creative(&s(&["pdf-roundtrip-demo", "--pages", "3", "--json"])),
+            0
+        );
+        assert_eq!(cmd_creative(&s(&["pdf-roundtrip-demo", "--pages", "0"])), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn creative_idml_roundtrip_demo_passes_in_human_and_json_modes() -> Result<(), String> {
+        let idml = build_idml_roundtrip_demo_report()?;
+        assert_eq!(idml.mimetype, IDML_CLEAN_MIMETYPE);
+        assert_eq!(idml.story_count, 2);
+        assert_eq!(idml.paragraph_count, 3);
+        assert_eq!(idml.entry_count, 5);
+        assert!(idml.byte_identical);
+        assert_eq!(idml.blake3_hex.len(), 64);
+
+        let idml_json = idml_roundtrip_demo_to_json(&idml);
+        assert_eq!(idml_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            idml_json.get("byteIdentical").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(cmd_creative(&s(&["idml-roundtrip-demo"])), 0);
+        assert_eq!(cmd_creative(&s(&["idml-roundtrip-demo", "--json"])), 0);
         Ok(())
     }
 }

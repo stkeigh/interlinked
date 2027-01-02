@@ -16,6 +16,8 @@ use mia_gpu::{BackendApi, DamageRect, FramePresenter, ImeCandidateRect, KeyCode,
 use mia_gui::WorkstationApp;
 use mia_ui::UiEngine;
 
+pub use interlinked_dispatch::SseCollabFileEvent;
+pub use interlinked_platform_adapters::PqCollabBridgeReport;
 pub use unified_runtime::{
     DeveloperQueryAnswer, UnifiedForgeRuntime, UnifiedForgeState, build_unified_forge_router,
     project_unified_forge_view,

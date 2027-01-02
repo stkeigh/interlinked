@@ -486,13 +486,19 @@ fn route_http_request(stream: &mut TcpStream, state: &mut MirrorRuntime, req: &P
         ("GET", "/") => serve_html_root(stream, state),
         ("GET", "/view.json") => serve_view_json(stream, state),
         ("GET", "/events") => serve_sse_events(stream, state, req),
+        ("GET", "/collab/files") => serve_collab_files_get(stream, state),
+        ("POST", "/collab/file") => serve_collab_file_post(stream, state, req),
         ("POST", "/dispatch") => serve_dispatch_post(stream, state, req, None),
         ("POST", "/chat") => serve_chat_post(stream, state, req),
         ("POST", path) if path.starts_with("/action/") => {
             let route = path.strip_prefix("/action/").unwrap_or("");
             serve_dispatch_post(stream, state, req, Some(route));
         }
-        (_, "/" | "/view.json" | "/events" | "/dispatch" | "/chat") => {
+        (
+            _,
+            "/" | "/view.json" | "/events" | "/dispatch" | "/chat" | "/collab/files"
+            | "/collab/file",
+        ) => {
             write_json_response(
                 stream,
                 "405 Method Not Allowed",
@@ -653,6 +659,153 @@ fn serve_chat_post(stream: &mut TcpStream, state: &mut MirrorRuntime, req: &Pars
                 ("text", JsonValue::Str(msg.text)),
                 ("is_local", JsonValue::Bool(msg.is_local)),
             ]);
+            write_json_response(stream, "200 OK", &resp);
+        }
+        Err(err) => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                &j_obj([
+                    ("ok", JsonValue::Bool(false)),
+                    ("error", JsonValue::Str(err.to_string())),
+                ]),
+            );
+        }
+    }
+}
+
+#[cfg(feature = "mia-gui")]
+fn serve_collab_files_get(stream: &mut TcpStream, state: &MirrorRuntime) {
+    let files: Vec<JsonValue> = state
+        .sse_ring
+        .recent_file_events(64)
+        .into_iter()
+        .map(|ev| ev.to_json())
+        .collect();
+    let resp = j_obj([
+        ("ok", JsonValue::Bool(true)),
+        ("count", j_usize(files.len())),
+        ("files", JsonValue::Array(files)),
+    ]);
+    write_json_response(stream, "200 OK", &resp);
+}
+
+#[cfg(feature = "mia-gui")]
+struct ParsedCollabFilePayload {
+    transfer_id: u64,
+    stage: String,
+    filename: String,
+    bytes: usize,
+    chunk_index: u32,
+    total_chunks: u32,
+    blake3_hex: String,
+    verified_root: bool,
+}
+
+#[cfg(feature = "mia-gui")]
+fn parse_collab_file_payload(body: &[u8]) -> Result<ParsedCollabFilePayload, String> {
+    let raw = std::str::from_utf8(body).map_err(|_| "collab file body must be valid UTF-8")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty /collab/file body".to_string());
+    }
+    let val = parse_json(trimmed).map_err(|e| format!("invalid JSON body: {e}"))?;
+    let transfer_id = val
+        .get("transferId")
+        .and_then(JsonValue::as_i64)
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| "missing non-negative integer 'transferId'".to_string())?;
+    let stage = val
+        .get("stage")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "missing string 'stage'".to_string())?
+        .to_string();
+    let filename = val
+        .get("filename")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "missing string 'filename'".to_string())?
+        .to_string();
+    let bytes = val
+        .get("bytes")
+        .and_then(JsonValue::as_i64)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| "missing non-negative integer 'bytes'".to_string())?;
+    let chunk_index = val
+        .get("chunkIndex")
+        .and_then(JsonValue::as_i64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let total_chunks = val
+        .get("totalChunks")
+        .and_then(JsonValue::as_i64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let blake3_hex = val
+        .get("blake3Hex")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let verified_root = val
+        .get("verifiedRoot")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    Ok(ParsedCollabFilePayload {
+        transfer_id,
+        stage,
+        filename,
+        bytes,
+        chunk_index,
+        total_chunks,
+        blake3_hex,
+        verified_root,
+    })
+}
+
+#[cfg(feature = "mia-gui")]
+fn serve_collab_file_post(
+    stream: &mut TcpStream,
+    state: &mut MirrorRuntime,
+    req: &ParsedHttpRequest,
+) {
+    if let Err(reason) = validate_dispatch_headers(&req.headers) {
+        write_json_response(
+            stream,
+            "403 Forbidden",
+            &j_obj([
+                ("ok", JsonValue::Bool(false)),
+                ("error", JsonValue::Str(reason.to_string())),
+            ]),
+        );
+        return;
+    }
+
+    let p = match parse_collab_file_payload(&req.body) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                &j_obj([
+                    ("ok", JsonValue::Bool(false)),
+                    ("error", JsonValue::Str(msg)),
+                ]),
+            );
+            return;
+        }
+    };
+
+    match state.sse_ring.push_collab_file_event(
+        p.transfer_id,
+        &p.stage,
+        &p.filename,
+        p.bytes,
+        p.chunk_index,
+        p.total_chunks,
+        &p.blake3_hex,
+        p.verified_root,
+    ) {
+        Ok((_record, ev)) => {
+            let resp = j_obj([("ok", JsonValue::Bool(true)), ("event", ev.to_json())]);
             write_json_response(stream, "200 OK", &resp);
         }
         Err(err) => {
@@ -1123,6 +1276,49 @@ mod tests {
             Ok(())
         }
 
+        fn assert_mirror_collab_file_endpoints(addr: SocketAddr) -> Result<(), String> {
+            let local_origin = format!("http://{addr}");
+            let body = r#"{"transferId":7,"stage":"completed","filename":"patch.bin","bytes":512,"chunkIndex":2,"totalChunks":2,"blake3Hex":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","verifiedRoot":true}"#;
+            let evil_file = send_raw_http(
+                addr,
+                &format!(
+                    "POST /collab/file HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )?;
+            assert!(evil_file.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+            let ok_file = send_raw_http(
+                addr,
+                &format!(
+                    "POST /collab/file HTTP/1.1\r\nHost: {addr}\r\nOrigin: {local_origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )?;
+            assert!(ok_file.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(ok_file.contains("\"stage\":\"completed\""));
+            assert!(ok_file.contains("\"verified_root\":true"));
+
+            let list_resp = send_raw_http(
+                addr,
+                &format!("GET /collab/files HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            )?;
+            assert!(list_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(list_resp.contains("\"count\":1"));
+            assert!(list_resp.contains("\"filename\":\"patch.bin\""));
+
+            let sse_file = send_raw_http(
+                addr,
+                &format!(
+                    "GET /events HTTP/1.1\r\nHost: {addr}\r\nLast-Event-ID: 4\r\nConnection: close\r\n\r\n"
+                ),
+            )?;
+            assert!(sse_file.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(sse_file.contains("event: collab_file\n"));
+            assert!(sse_file.contains("\"patch.bin\""));
+            Ok(())
+        }
+
         fn send_dispatch_post(
             addr: SocketAddr,
             origin: &str,
@@ -1201,7 +1397,7 @@ mod tests {
                 off_root: true,
                 bind: addr.to_string(),
                 tab: GuiTabChoice::Code,
-                max_requests: Some(12),
+                max_requests: Some(16),
                 as_json: true,
             };
             let repo_bg = repo.clone();
@@ -1213,11 +1409,12 @@ mod tests {
             assert_mirror_read_endpoints(addr)?;
             assert_mirror_dispatch_endpoints(addr, &repo)?;
             assert_mirror_chat_and_sse_replay(addr)?;
+            assert_mirror_collab_file_endpoints(addr)?;
 
             let summary = server
                 .join()
                 .map_err(|_| "web-mirror server thread panicked".to_string())??;
-            assert_eq!(summary.requests_served, 12);
+            assert_eq!(summary.requests_served, 16);
             assert_eq!(summary.dispatches_applied, 2);
             assert_eq!(summary.pm_auto_saves, 1);
             assert_eq!(summary.chat_messages, 1);
