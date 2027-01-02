@@ -517,6 +517,7 @@ mod tests {
             (mia_gui::ROUTE_CREATIVE_EXPORT_PNG, "png"),
             (mia_gui::ROUTE_CREATIVE_EXPORT_SVG, "svg"),
             (mia_gui::ROUTE_CREATIVE_EXPORT_DXF, "dxf"),
+            (mia_gui::ROUTE_CREATIVE_EXPORT_WAV, "wav"),
         ] {
             let out = router.dispatch(
                 &mut app,
@@ -534,6 +535,18 @@ mod tests {
                 "expected projected view to mention export={needle}, got: {json}"
             );
         }
+
+        let digest_out = router.dispatch(
+            &mut app,
+            interlinked_dispatch::RouteRequest {
+                path: mia_gui::ROUTE_COMMAND_SPRINT_DIGEST.to_string(),
+                principal,
+                focus_epoch: epoch,
+                payload: JsonValue::Null,
+            },
+        );
+        assert_eq!(digest_out.status, interlinked_dispatch::RouteStatus::Ok);
+        assert!(app.status_banner.starts_with("Sprint:"));
         Ok(())
     }
 }

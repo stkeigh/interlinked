@@ -320,7 +320,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "drongo",
-        description: "Manage Drongo CST/CAS workspace, DAW layers, SCC unbraiding, and green OpLog milestones.",
+        description: "Manage Drongo CST/CAS workspace, DAW layers, SCC unbraiding, DAG LCA/divergence demo (dag-demo), and green OpLog milestones.",
         flags: &[
             "--target",
             "--native",
@@ -486,7 +486,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "creative",
-        description: "Run deterministic SVG Bézier flattening (svg-demo), IDML manifest/round-trip/spreads (indd-demo, idml-roundtrip-demo, idml-spreads-demo), RGBA8 PNG/PPM encode & decode round-trip with OKLCH harmony (raster-demo, png-roundtrip-demo), 2D parametric CAD sketch solving + ASCII DXF R12 round-trip (cad-dxf-demo, dxf-roundtrip-demo), or multi-page PDF COS incremental-update round-trip (pdf-roundtrip-demo).",
+        description: "Run deterministic SVG Bézier flattening & 2D affine transforms (svg-demo, transform-demo), IDML manifest/round-trip/spreads (indd-demo, idml-roundtrip-demo, idml-spreads-demo), RGBA8 PNG/PPM encode & decode round-trip with OKLCH harmony (raster-demo, png-roundtrip-demo), 2D parametric CAD sketch solving + ASCII DXF R12 round-trip (cad-dxf-demo, dxf-roundtrip-demo), or multi-page PDF COS incremental-update round-trip (pdf-roundtrip-demo).",
         flags: &["--pages", "--json"],
     },
     CommandSpec {
